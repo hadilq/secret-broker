@@ -25,7 +25,9 @@ const USAGE: &str = "usage:
   secret-broker log head                 print the latest entry's hash (write it down)
   secret-broker run <profile> [args...]  run an allowlisted command (same as secret-run)
   secret-run [--stdin|--no-stdin] <profile> [args...]
-  secret-broker daemon --config FILE [--socket PATH] [--agent-socket PATH]   (system service)
+  secret-broker daemon --config FILE [--socket PATH] [--agent-socket PATH] [--drop-to USER]
+                                         (system service; --drop-to: started as root, e.g. by
+                                         launchd on macOS, become USER after starting helpers)
   secret-broker version
 ";
 
@@ -440,16 +442,28 @@ fn daemon(args: &[String]) -> Result<()> {
     let mut cfg_path = None;
     let mut sock = None;
     let mut agent_sock = None;
+    let mut drop_to: Option<String> = None;
     let mut it = args.iter();
     while let Some(a) = it.next() {
         match a.as_str() {
             "--config" => cfg_path = it.next().cloned(),
             "--socket" => sock = it.next().cloned(),
             "--agent-socket" => agent_sock = it.next().cloned(),
+            "--drop-to" => match it.next() {
+                Some(u) if !u.is_empty() => drop_to = Some(u.clone()),
+                _ => return Err(Error::msg("--drop-to needs a user name")),
+            },
             other => return Err(Error::msg(format!("unknown option {other}"))),
         }
     }
     let cfg_path = cfg_path.ok_or_else(|| Error::msg("--config is required"))?;
+    if let Some(u) = &drop_to {
+        if sys::geteuid() != 0 {
+            return Err(Error::msg(format!(
+                "--drop-to {u} needs root: start the daemon as root (launchd daemon) so it can start the exec helper and then drop to {u}"
+            )));
+        }
+    }
     let cfg = config::load(&cfg_path)?;
     // The unit may grant CAP_SYS_PTRACE (proc helper) and CAP_SETUID/SETGID
     // (exec helper). Spawn both first, then drop every capability so the
@@ -482,6 +496,13 @@ fn daemon(args: &[String]) -> Result<()> {
                 .map_err(|e| e.context("exec-helper"))?,
         )
     };
+    // macOS (launchd, no capabilities): the helpers above keep root to switch
+    // to the sb-* users; the daemon itself becomes the broker user before it
+    // binds the sockets or ever holds a secret.
+    if let Some(u) = &drop_to {
+        let (uid, gid) = sys::drop_privileges_to(u)?;
+        eprintln!("secret-broker: running as {u} ({uid}:{gid})");
+    }
     sys::drop_all_caps()?;
     if sys::effective_caps().unwrap_or(0) != 0 {
         return Err(Error::msg("capabilities still present after dropping them"));

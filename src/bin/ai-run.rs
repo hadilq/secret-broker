@@ -1,7 +1,9 @@
-//! `ai-run`: run an AI agent (or anything) in a bubblewrap sandbox.
-//! See `secret_broker::sandbox` for what the sandbox contains.
+//! `ai-run`: run an AI agent (or anything) in a sandbox: bubblewrap on Linux,
+//! Seatbelt (`sandbox-exec`) on macOS. See `secret_broker::sandbox` and
+//! `secret_broker::seatbelt` for what each sandbox contains.
 
 use secret_broker::sandbox::{self, Config, Ctx, RealFs};
+use secret_broker::seatbelt;
 use secret_broker::{bail, sys, Error, Result};
 use std::io::Read;
 use std::os::fd::{AsRawFd, IntoRawFd};
@@ -13,10 +15,12 @@ use std::process::{Command, ExitCode, Stdio};
 const USAGE: &str =
     "usage: ai-run --config FILE [--profile NAME] [--print] [--] [COMMAND [ARGS...]]
        ai-run --config FILE --list
-Runs COMMAND (default: $SHELL) in a bubblewrap sandbox: credential paths
-masked, $HOME read-only except the configured writable paths, no session
-bus/gpg-agent/keyring/compositor IPC, own pid namespace. The secret-broker
-socket stays reachable, so `secret-run` works inside.
+Runs COMMAND (default: $SHELL) in a sandbox. Linux (bubblewrap): credential
+paths masked, $HOME read-only except the configured writable paths, no
+session bus/gpg-agent/keyring/compositor IPC, own pid namespace. macOS
+(Seatbelt, /usr/bin/sandbox-exec): credential paths unreadable, writes only
+to the writable paths and temp dirs, no gpg-agent/ssh-agent/keychain.
+The secret-broker agent socket stays reachable, so `secret-run` works inside.
 The Home Manager module installs `ai-run` with --config already set.
 ";
 
@@ -108,7 +112,7 @@ fn clean_stale(profile_dir: &Path) {
 
 fn run(args: &[String]) -> Result<ExitCode> {
     let o = parse(args)?;
-    let Some(cfg_path) = o.config else {
+    let Some(cfg_path) = o.config.clone() else {
         bail!("no --config given\n{USAGE}");
     };
     let cfg = Config::parse(
@@ -138,19 +142,22 @@ fn run(args: &[String]) -> Result<ExitCode> {
         env,
         legacy_tiocsti,
     };
-    let mut plan = sandbox::plan(&cfg, &o.profile, &ctx, &RealFs)?;
     // Lets wrappers inside the sandbox (e.g. Grok Bot's $SHELL) nest a
     // stricter profile from the same config.
     let abs_cfg = std::fs::canonicalize(&cfg_path).unwrap_or_else(|_| PathBuf::from(&cfg_path));
+    let mut cmd = o.cmd.clone();
+    if cmd.is_empty() {
+        cmd.push(std::env::var("SHELL").unwrap_or_else(|_| "/bin/sh".into()));
+    }
+    if cfg!(target_os = "macos") {
+        return run_seatbelt(&cfg, &o, &ctx, &abs_cfg, &cmd);
+    }
+    let mut plan = sandbox::plan(&cfg, &o.profile, &ctx, &RealFs)?;
     plan.env.retain(|(k, _)| k != "AI_RUN_CONFIG");
     plan.env.push((
         "AI_RUN_CONFIG".into(),
         abs_cfg.to_string_lossy().into_owned(),
     ));
-    let mut cmd = o.cmd;
-    if cmd.is_empty() {
-        cmd.push(std::env::var("SHELL").unwrap_or_else(|_| "/bin/sh".into()));
-    }
 
     if o.print {
         let mut line = vec![quote(&cfg.bwrap)];
@@ -256,19 +263,75 @@ fn run(args: &[String]) -> Result<ExitCode> {
     bail!("exec {}: {err}", cfg.bwrap)
 }
 
+/// macOS: exec `sandbox-exec -p <profile> -- cmd...` (never unsandboxed).
+fn run_seatbelt(
+    cfg: &Config,
+    o: &Opts,
+    ctx: &Ctx,
+    abs_cfg: &Path,
+    cmd: &[String],
+) -> Result<ExitCode> {
+    let mut plan = seatbelt::plan(cfg, &o.profile, ctx, &RealFs)?;
+    plan.env.retain(|(k, _)| k != "AI_RUN_CONFIG");
+    plan.env.push((
+        "AI_RUN_CONFIG".into(),
+        abs_cfg.to_string_lossy().into_owned(),
+    ));
+    let exe = cfg
+        .sandbox_exec
+        .clone()
+        .unwrap_or_else(|| seatbelt::SANDBOX_EXEC.into());
+    if o.print {
+        let mut line = vec![quote(&exe), "-p".into(), "\"$PROFILE\"".into(), "--".into()];
+        line.extend(cmd.iter().map(|a| quote(a)));
+        println!("{}", line.join(" "));
+        println!("# PROFILE:");
+        for l in plan.profile.lines() {
+            println!("#   {l}");
+        }
+        for (k, _) in &plan.env {
+            println!("# env {k}");
+        }
+        return Ok(ExitCode::SUCCESS);
+    }
+    mkdirs(&plan.create_dirs)?;
+    let mut c = if seatbelt::is_sandboxed() {
+        // Seatbelt can't nest (sandbox_apply fails). Inside the same profile
+        // the outer sandbox already applies; anything else is refused.
+        let current = std::env::var("AI_RUN_PROFILE").unwrap_or_default();
+        if current != o.profile {
+            bail!(
+                "already inside a sandbox (AI_RUN_PROFILE={current:?}); macOS cannot nest profile {:?} inside it",
+                o.profile
+            );
+        }
+        let Some((prog, rest)) = cmd.split_first() else {
+            bail!("no command");
+        };
+        let mut c = Command::new(prog);
+        c.args(rest);
+        c
+    } else {
+        let mut c = Command::new(&exe);
+        c.arg("-p").arg(&plan.profile).arg("--").args(cmd);
+        c
+    };
+    c.env_clear()
+        .envs(plan.env.iter().map(|(k, v)| (k.as_str(), v.as_str())));
+    // SAFETY: close inherited fds (a host broker.sock) before exec; only
+    // close(2) runs in the child.
+    unsafe {
+        c.pre_exec(|| {
+            sys::close_from(3);
+            Ok(())
+        });
+    }
+    let err = c.exec();
+    bail!("exec {exe}: {err}")
+}
+
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
-    // bubblewrap is Linux-only. Refuse rather than run the agent unsandboxed;
-    // a macOS backend (sandbox-exec / Seatbelt profile) is not written yet.
-    if !cfg!(target_os = "linux")
-        && !args
-            .iter()
-            .take_while(|a| *a != "--")
-            .any(|a| a == "--print" || a == "--list")
-    {
-        eprintln!("ai-run: not supported on this OS yet (needs bubblewrap; a macOS sandbox-exec backend is planned). Refusing to run unsandboxed.");
-        return ExitCode::from(125);
-    }
     match run(&args) {
         Ok(c) => c,
         Err(e) => {

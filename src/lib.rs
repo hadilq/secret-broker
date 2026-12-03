@@ -21,6 +21,7 @@ pub mod policy;
 pub mod proto;
 pub mod redact;
 pub mod sandbox;
+pub mod seatbelt;
 pub mod secmem;
 pub mod server;
 pub mod sops;

@@ -672,6 +672,37 @@ pub fn apply_profile_creds(uid: u32, gid: u32) -> std::io::Result<()> {
     Ok(())
 }
 
+/// Permanently become `user` (its primary group, no supplementary groups),
+/// for a daemon started as root (macOS launchd: there are no capabilities to
+/// drop, so the uid change is the boundary). Verifies that real, effective
+/// and saved ids changed and that root cannot be regained.
+pub fn drop_privileges_to(user: &str) -> Result<(u32, u32)> {
+    let (uid, gid) = ids_of(user)?;
+    if uid == 0 || gid == 0 {
+        bail!("--drop-to {user}: refusing to drop to uid/gid 0");
+    }
+    apply_profile_creds(uid, gid)
+        .map_err(|e| Error::msg(format!("drop privileges to {user}: {e}")))?;
+    if getuid() != uid || geteuid() != uid || getgid() != gid || getegid() != gid {
+        bail!("drop privileges to {user}: ids did not change");
+    }
+    // SAFETY: integer argument; this must fail now that we are not root.
+    if unsafe { libc::setuid(0) } == 0 {
+        bail!("drop privileges to {user}: could regain root");
+    }
+    Ok((uid, gid))
+}
+
+pub fn geteuid() -> u32 {
+    // SAFETY: geteuid never fails.
+    unsafe { libc::geteuid() }
+}
+
+pub fn getegid() -> u32 {
+    // SAFETY: getegid never fails.
+    unsafe { libc::getegid() }
+}
+
 #[cfg(target_os = "linux")]
 unsafe fn apply_ids(uid: u32, gid: u32) -> i32 {
     // SAFETY: integer ids; caller still has CAP_SETUID/CAP_SETGID.

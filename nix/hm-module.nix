@@ -67,8 +67,14 @@ in
       };
       pinentryPackage = mkOption {
         type = types.package;
-        default = if dcfg.enable && dcfg.pinentry then dialogPinentry else pkgs.pinentry-qt;
-        defaultText = lib.literalExpression "the secret-broker dialog's pinentry if dialog.pinentry, else pkgs.pinentry-qt";
+        default =
+          if dcfg.enable && dcfg.pinentry then
+            dialogPinentry
+          else if pkgs.stdenv.hostPlatform.isDarwin then
+            pkgs.pinentry_mac
+          else
+            pkgs.pinentry-qt;
+        defaultText = lib.literalExpression "the secret-broker dialog's pinentry if dialog.pinentry, else pkgs.pinentry_mac (macOS) or pkgs.pinentry-qt";
         description = "pinentry used when `recommended` is on.";
       };
     };
@@ -76,7 +82,8 @@ in
     dialog = {
       enable = mkOption {
         type = types.bool;
-        default = true;
+        default = pkgs.stdenv.hostPlatform.isLinux;
+        defaultText = lib.literalExpression "pkgs.stdenv.hostPlatform.isLinux";
         description = ''
           Run the approval dialog (`secret-broker-dialog prompter`) as a
           systemd user service in the graphical session. When the session is

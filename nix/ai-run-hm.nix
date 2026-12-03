@@ -1,9 +1,14 @@
-# programs.ai-run: run AI agents in a bubblewrap sandbox (same uid) that
-# masks credential paths, keeps most of $HOME read-only and exposes no
-# session bus / gpg-agent / keyring / compositor IPC. See README.md.
+# programs.ai-run: run AI agents in a sandbox (same uid) that masks
+# credential paths and keeps most of $HOME read-only. Linux: bubblewrap, no
+# session bus / gpg-agent / keyring / compositor IPC. macOS: a Seatbelt
+# profile run by /usr/bin/sandbox-exec (no gpg-agent / ssh-agent / keychain
+# unless a profile allows them). See README.md.
 { config, lib, pkgs, ... }:
 let
   cfg = config.programs.ai-run;
+  isDarwin = pkgs.stdenv.hostPlatform.isDarwin;
+  agentSocket =
+    if isDarwin then "/var/run/secret-broker/agent.sock" else "/run/secret-broker/agent.sock";
   inherit (lib) mkOption mkEnableOption mkIf types literalExpression;
 
   dbusType = types.submodule {
@@ -57,6 +62,25 @@ let
       env = mkOption { type = types.attrsOf types.str; default = { }; };
       keepEnv = mkOption { type = types.listOf types.str; default = [ ]; };
       pathPrefix = mkOption { type = types.listOf types.str; default = [ ]; };
+      writablePrefix = mkOption {
+        type = types.listOf types.str;
+        default = [ ];
+        description = ''
+          macOS only: path prefixes (relative to $HOME) that are writable, for
+          files an app replaces by rename (`.claude.json` and its
+          `.claude.json.tmp.*` siblings). Never created. Ignored on Linux.
+        '';
+      };
+      keychain = mkOption {
+        type = types.bool;
+        default = false;
+        description = ''
+          macOS only: let the sandbox reach the keychain daemon (securityd).
+          Off, it can't read login-keychain items (git-credential-osxkeychain,
+          `security find-generic-password`). Turn on only for apps that keep
+          their own login there.
+        '';
+      };
     };
   };
 
@@ -70,11 +94,11 @@ let
     runtime_files = p.runtimeFiles;
     keep_env = p.keepEnv;
     path_prefix = p.pathPrefix;
+    writable_prefix = p.writablePrefix;
+    inherit (p) keychain;
   };
 
-  configFile = pkgs.writeText "ai-run.json" (builtins.toJSON {
-    bwrap = "${cfg.bubblewrap}/bin/bwrap";
-    dbus_proxy = "${pkgs.xdg-dbus-proxy}/bin/xdg-dbus-proxy";
+  configFile = pkgs.writeText "ai-run.json" (builtins.toJSON ({
     mask = cfg.mask ++ cfg.extraMask;
     writable = cfg.writable ++ cfg.extraWritable;
     read_only = cfg.readOnly;
@@ -82,7 +106,12 @@ let
     env_deny = cfg.envDeny;
     inherit (cfg) env;
     profiles = lib.mapAttrs (_: toJsonProfile) cfg.profiles;
-  });
+  } // (if isDarwin then {
+    sandbox_exec = "/usr/bin/sandbox-exec";
+  } else {
+    bwrap = "${cfg.bubblewrap}/bin/bwrap";
+    dbus_proxy = "${pkgs.xdg-dbus-proxy}/bin/xdg-dbus-proxy";
+  })));
 
   # `ai-run` with the store config baked in: the sandboxed side can't edit
   # it (a config under ~/.config could be swapped by a sandboxed agent).
@@ -155,7 +184,7 @@ let
 in
 {
   options.programs.ai-run = {
-    enable = mkEnableOption "ai-run, a bubblewrap sandbox for AI agents";
+    enable = mkEnableOption "ai-run, a sandbox for AI agents (bubblewrap on Linux, Seatbelt on macOS)";
 
     package = mkOption {
       type = types.package;
@@ -165,6 +194,8 @@ in
     bubblewrap = mkOption {
       type = types.package;
       default = pkgs.bubblewrap;
+      defaultText = literalExpression "pkgs.bubblewrap";
+      description = "bubblewrap (Linux only; unused on macOS).";
     };
 
     toolsShell = mkOption {
@@ -198,7 +229,7 @@ in
         ".local/share/keyrings" ".local/share/kwalletd" ".pki"
         ".config/sops" ".config/age"
         # CLI credentials
-        ".config/gh" ".config/hub" ".config/github-copilot"
+        ".config/gh" ".config/glab-cli" ".config/hub" ".config/github-copilot"
         ".git-credentials" ".config/git/credentials" ".netrc" ".npmrc" ".pypirc"
         ".cargo/credentials" ".cargo/credentials.toml"
         ".docker/config.json" ".config/containers/auth.json"
@@ -227,7 +258,23 @@ in
         "/var/run/secret-broker/broker.sock"
         # the broker's audit log (who unlocked/ran what): yours to read, not the agent's
         "/var/log/secret-broker"
+      ]
+      ++ lib.optionals isDarwin [
+        # macOS: keychains, browsers, mail/messages, app logins under ~/Library
+        "Library/Keychains" "Library/Cookies" "Library/Safari" "Library/Mail" "Library/Messages"
+        "Library/Application Support/glab-cli"
+        "Library/Application Support/Google/Chrome" "Library/Application Support/Firefox"
+        "Library/Application Support/BraveSoftware" "Library/Application Support/Arc"
+        "Library/Application Support/Microsoft Edge" "Library/Application Support/zen"
+        "Library/Application Support/Signal" "Library/Application Support/Slack"
+        "Library/Application Support/discord" "Library/Application Support/Element"
+        "Library/Application Support/Proton Pass" "Library/Application Support/1Password"
+        "Library/Group Containers/2BUA8C4S2C.com.1password"
+        "Library/Application Support/Claude" "Library/Application Support/Cursor"
+        "Library/Application Support/Grok Bot" ".cursor"
+        ".docker/run"
       ];
+      defaultText = literalExpression "credential, browser, messenger and AI-agent login paths (see nix/ai-run-hm.nix)";
     };
     extraMask = mkOption { type = types.listOf types.str; default = [ ]; };
 
@@ -242,7 +289,8 @@ in
       default = [
         "dev" "Documents" "Downloads" "Projects" "Work" "Pictures" "Videos" "Music"
         "go" ".cache" ".cargo/registry" ".cargo/git" ".npm" "agent-tools"
-      ];
+      ]
+      ++ lib.optionals isDarwin [ "Library/Caches" ];
     };
     extraWritable = mkOption { type = types.listOf types.str; default = [ ]; };
     readOnly = mkOption {
@@ -262,7 +310,7 @@ in
     env = mkOption {
       type = types.attrsOf types.str;
       default = {
-        SECRET_BROKER_SOCKET = "/run/secret-broker/agent.sock";
+        SECRET_BROKER_SOCKET = agentSocket;
       };
       description = ''
         Variables set in every profile (a profile's own `env` wins). The
@@ -288,12 +336,12 @@ in
   };
 
   config = mkIf cfg.enable {
-    assertions = [
-      {
-        assertion = pkgs.stdenv.hostPlatform.isLinux;
-        message = "programs.ai-run: the sandbox uses bubblewrap (Linux only); a macOS sandbox-exec backend is not implemented yet.";
-      }
-    ];
+    assertions = lib.optionals isDarwin (
+      lib.mapAttrsToList (name: p: {
+        assertion = p.dbus == null;
+        message = "programs.ai-run.profiles.${name}.dbus: there is no session bus to filter on macOS; leave it null.";
+      }) cfg.profiles
+    );
     programs.ai-run.profiles = {
       default.description = lib.mkDefault "generic: credentials masked, no bus, no GUI";
       grok-build = {
@@ -311,7 +359,7 @@ in
         # output only; the nested grok-bot-tools sandbox sees it read-only.
         writable = [ ".config/Grok Bot" ".grokbot" ".local/share/pki" "terminals" ];
         gui = lib.mkDefault true;
-        dbus = lib.mkDefault {
+        dbus = lib.mkIf (!isDarwin) (lib.mkDefault {
           talk = [ "org.freedesktop.Notifications" "org.kde.StatusNotifierWatcher" ];
           own = [ "org.kde.*" ];
           call = [
@@ -322,9 +370,11 @@ in
             "org.freedesktop.portal.Desktop=org.freedesktop.portal.Request.*@/org/freedesktop/portal/desktop/request/*"
           ];
           broadcast = [ "org.freedesktop.portal.Desktop=*@/org/freedesktop/portal/*" ];
-        };
-        env.SHELL = "${toolsShell}/bin/zsh";
-        pathPrefix = [ "${xdgOpenShim}/bin" ];
+        });
+        # Linux: tool commands nest the stricter grok-bot-tools sandbox.
+        # Seatbelt can't nest sandboxes, so on macOS they run in this one.
+        env.SHELL = lib.mkIf (!isDarwin) "${toolsShell}/bin/zsh";
+        pathPrefix = lib.mkIf (!isDarwin) [ "${xdgOpenShim}/bin" ];
       };
       grok-bot-tools.description = lib.mkDefault "commands Grok Bot runs: like default, nested inside grok-bot";
     };

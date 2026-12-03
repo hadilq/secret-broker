@@ -6,8 +6,9 @@
   outputs =
     { self, nixpkgs }:
     let
-      # macOS: the broker, secret-run and their tests/clippy (no dialog, no
-      # ai-run sandbox, no NixOS module yet; see "macOS" in README.md).
+      # macOS: the broker, secret-run, ai-run (Seatbelt backend) and their
+      # tests/clippy, plus darwinModules (launchd daemon). No dialog; see
+      # "macOS" in README.md.
       systems = [
         "x86_64-linux"
         "aarch64-linux"
@@ -35,6 +36,8 @@
 
       nixosModules.default = ./nix/nixos-module.nix;
       nixosModules.secret-broker = ./nix/nixos-module.nix;
+      darwinModules.default = ./nix/darwin-module.nix;
+      darwinModules.secret-broker = ./nix/darwin-module.nix;
       homeManagerModules.default = ./nix/hm-module.nix;
       homeManagerModules.secret-broker = ./nix/hm-module.nix;
 

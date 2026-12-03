@@ -80,8 +80,8 @@ jobs:
     # Apple silicon runner (aarch64-darwin). Checks that the broker builds,
     # passes clippy (-D warnings, no-panic lints) and its tests on macOS:
     # getpeereid/LOCAL_PEERPID peer credentials, libproc caller details,
-    # the daemon over real sockets, and that the Linux-only parts (Wayland
-    # dialog, bubblewrap ai-run) refuse cleanly instead of crashing.
+    # the daemon over real sockets, ai-run's Seatbelt backend against the real
+    # sandbox-exec, and that the Linux-only Wayland dialog refuses cleanly.
     name: macOS (aarch64-darwin)
     runs-on: macos-15
     timeout-minutes: 45
@@ -104,7 +104,7 @@ jobs:
             echo "::error::integration tests skipped on macOS"
             exit 1
           fi
-      - name: Linux-only parts refuse cleanly
+      - name: Linux-only parts refuse cleanly, ai-run refuses a bad config
         shell: bash
         run: |
           nix develop -c cargo build --workspace --locked

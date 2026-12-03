@@ -3,7 +3,8 @@
 //! an explicit set of sockets reachable.
 //!
 //! This module only *plans* the sandbox (pure, unit-tested); `src/bin/ai-run.rs`
-//! starts the optional D-Bus proxy and execs bwrap.
+//! starts the optional D-Bus proxy and execs bwrap. On macOS the same config
+//! is turned into a Seatbelt profile instead: see `crate::seatbelt`.
 
 use crate::bail;
 use crate::error::Result;
@@ -15,8 +16,10 @@ use std::path::{Component, Path, PathBuf};
 #[derive(Debug, Default, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct Config {
-    /// Absolute path of `bwrap`.
+    /// Absolute path of `bwrap` (required on Linux; unused on macOS).
     pub bwrap: String,
+    /// Absolute path of `sandbox-exec` (macOS; default `/usr/bin/sandbox-exec`).
+    pub sandbox_exec: Option<String>,
     /// Absolute path of `xdg-dbus-proxy` (needed by profiles with `dbus`).
     pub dbus_proxy: Option<String>,
     /// Paths hidden from every profile (relative paths are under $HOME).
@@ -63,6 +66,14 @@ pub struct Profile {
     pub keep_env: Vec<String>,
     /// Directories prepended to PATH.
     pub path_prefix: Vec<String>,
+    /// macOS only: path prefixes (relative to $HOME) that are writable, for
+    /// files replaced by rename (`.claude.json` -> `.claude.json.tmp.123`).
+    /// Never created.
+    pub writable_prefix: Vec<String>,
+    /// macOS only: allow the keychain daemon (securityd). Off: the sandbox
+    /// cannot ask the login keychain for passwords (git-credential-osxkeychain,
+    /// `security find-generic-password`, ...).
+    pub keychain: bool,
 }
 
 #[derive(Debug, Default, Clone, PartialEq, Eq, Deserialize)]
@@ -89,8 +100,12 @@ impl Dbus {
 impl Config {
     pub fn parse(json: &[u8]) -> Result<Config> {
         let c: Config = serde_json::from_slice(json)?;
-        if !c.bwrap.starts_with('/') {
+        let need_bwrap = cfg!(target_os = "linux") || !c.bwrap.is_empty();
+        if need_bwrap && !c.bwrap.starts_with('/') {
             bail!("config: bwrap must be an absolute path");
+        }
+        if c.sandbox_exec.as_ref().is_some_and(|p| !p.starts_with('/')) {
+            bail!("config: sandbox_exec must be an absolute path");
         }
         for (name, p) in &c.profiles {
             if p.dbus.is_some() && c.dbus_proxy.is_none() {
@@ -178,15 +193,15 @@ pub fn expand(home: &Path, p: &str) -> Result<PathBuf> {
     Ok(path)
 }
 
-fn s(p: &Path) -> String {
+pub(crate) fn s(p: &Path) -> String {
     p.to_string_lossy().into_owned()
 }
 
-fn in_store(p: &Path) -> bool {
+pub(crate) fn in_store(p: &Path) -> bool {
     p.starts_with("/nix/store")
 }
 
-fn env_get<'a>(env: &'a [(String, String)], k: &str) -> Option<&'a str> {
+pub(crate) fn env_get<'a>(env: &'a [(String, String)], k: &str) -> Option<&'a str> {
     env.iter()
         .find(|(n, _)| n == k)
         .map(|(_, v)| v.as_str())
@@ -223,11 +238,11 @@ fn run_bind_src(fs: &dyn Probe, dest: &Path) -> PathBuf {
     }
 }
 
-fn is_broker_sock(p: &Path) -> bool {
+pub(crate) fn is_broker_sock(p: &Path) -> bool {
     BROKER_SOCK.iter().any(|s| p == Path::new(s))
 }
 
-fn is_forbidden_writable(p: &Path) -> bool {
+pub(crate) fn is_forbidden_writable(p: &Path) -> bool {
     const ROOTS: &[&str] = &[
         "/", "/run", "/var", "/var/run", "/etc", "/usr", "/dev", "/proc", "/sys",
     ];
@@ -461,8 +476,22 @@ pub fn plan(cfg: &Config, name: &str, ctx: &Ctx, fs: &dyn Probe) -> Result<Plan>
         }
     }
     p.args = a;
+    let extra = std::mem::take(&mut p.env);
+    p.env = build_env(cfg, prof, name, ctx, extra)?;
+    Ok(p)
+}
 
-    // Environment.
+/// The sandbox's environment: the caller's minus `ALWAYS_UNSET`, `env_unset`
+/// and `env_deny` (unless kept), then `extra` (backend-specific, e.g. the
+/// D-Bus proxy address or TMPDIR), the global and the profile's `env`,
+/// `AI_RUN_PROFILE`, and `path_prefix` in front of PATH.
+pub(crate) fn build_env(
+    cfg: &Config,
+    prof: &Profile,
+    name: &str,
+    ctx: &Ctx,
+    mut extra: Vec<(String, String)>,
+) -> Result<Vec<(String, String)>> {
     let mut env: Vec<(String, String)> = ctx
         .env
         .iter()
@@ -482,7 +511,7 @@ pub fn plan(cfg: &Config, name: &str, ctx: &Ctx, fs: &dyn Probe) -> Result<Plan>
             && k != "AI_RUN_PROFILE"
             && k != "AI_RUN_CONFIG"
     });
-    env.append(&mut p.env);
+    env.append(&mut extra);
     env.extend(
         cfg.env
             .iter()
@@ -505,8 +534,7 @@ pub fn plan(cfg: &Config, name: &str, ctx: &Ctx, fs: &dyn Probe) -> Result<Plan>
         parts.push(old);
         env.push(("PATH".into(), parts.join(":")));
     }
-    p.env = env;
-    Ok(p)
+    Ok(env)
 }
 
 #[cfg(test)]
