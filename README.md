@@ -549,6 +549,100 @@ ai-run --print -p grok-bot -- grok-bot   # show the bwrap command line
   writes) still reach it. `TIOCSTI` injection is blocked by the kernel
   (`dev.tty.legacy_tiocsti = 0`; ai-run adds `--new-session` otherwise).
 
+## ai-effect
+
+On Linux the package also installs a static `ai-effect`. It is not tied to
+one project, and it does not know how that project is reached. The agent
+stays on the host. `ai-effect supervise` listens on a Unix socket and is the
+only process that executes anything. It executes the prefix program it was
+given, and nothing else:
+
+```
+ai-effect supervise --socket SOCK --project DIR [--shell PATH] -- PROGRAM ARG...
+```
+
+`PROGRAM` is an absolute path. The arguments after `--` are the prefix for
+every command. Two tokens are replaced per command: `@cwd` becomes that
+command's working directory, and `@tty ARG` keeps `ARG` only when standard
+input is a terminal. The command is appended after the prefix. A harness
+invocation of `-c` or `-lc` appends `SHELL -c SCRIPT`. With no command, it
+appends `SHELL`. `--shell` names that interpreter and defaults to `/bin/sh`.
+It is an argument of the prefix, not a shell `ai-effect` runs on the host, so
+`/bin/sh`, bash, zsh, and fish are the same kind of setting.
+
+`podman exec`, `ssh`, and `ssh` in front of `podman exec` are prefixes a
+launcher passes in. OpenSSH joins those arguments into one string for the
+remote shell, so a launcher that must keep each argument quotes them before
+calling `ssh`. End the prefix with `--` when the next arguments must be the
+remote command (`podman exec … --`).
+
+When the agent executes `ai-effect`, that process only forwards the command
+and the standard streams. It does not execute the command itself. A working
+directory outside `--project` is refused (exit 126).
+
+`AI_EFFECT_SOCKET`, when set to an absolute path, chooses the supervisor.
+Otherwise the socket is `/run/user/<uid>/ai-effect.sock`. Each project needs
+its own socket, so a launcher sets `AI_EFFECT_SOCKET` before the harness
+runs. One supervisor still only executes the prefix program it was started
+with.
+
+`ai-effect` is not a shell and it does not link against bash, zsh, or fish.
+Point the harness tool shell at it with `GROK_SHELL` or `SHELL`. Grok 1.0.77
+keeps that path only when it contains `zsh`, so `lib.mkAiEffectCommand` names
+its tool-shell script `ai-effect-<name>-zsh`. That script is bash. It does
+not run the zsh package.
+
+`ai-effect launch` is the harness jail. It pivots into a new user, mount, and
+pid namespace. The host root is not mounted. The harness can open the project
+directory, the file it is executing, paths given with `--bind` or `--ro-bind`,
+`/dev/null`, and a fresh `/proc`. `--root DIR` makes `DIR` the filesystem, so
+a mounted container root is what file tools see. The place's `/nix/store` and
+`/run` are covered with an overlay: the place's files stay visible, and host
+store paths and the socket are mountpoints on a private tmpfs. They are not
+created in the place. `pivot_root` parks the old root on `/dev/put_old`,
+because `/dev` is a tmpfs the jail mounted and the place root may refuse a
+new directory. A sibling of the executable, the rest of the host `$HOME`,
+and `/proc/1/root` on the host stay outside that pivot. Capabilities are dropped before the harness runs. This is a mount
+namespace, not Landlock. The prefix program is not jailed: `podman` and `ssh`
+have to run on the host, and they are the way a shell command enters the place.
+
+`lib.mkAiEffectCommand` builds that launcher. The caller passes the harness
+binary, the project directory, an optional prepare script, and a bash
+snippet that defines the `prefix` array. The function writes the tool-shell
+script for one socket, starts the supervisor, and launches the harness.
+Prepare may set `project_mount` for the project path, or `root_mount` when
+the mounted directory is the whole filesystem. `container_project` overrides
+the workdir when the place uses a different path than the host project.
+The launcher binds the tool shell, bash, the CA bundle, and
+`~/.grok/auth.json` when that file exists. It does not bind the rest of
+`~/.grok`. With `root_mount`, the jailed client uses
+`AI_EFFECT_SOCKET=/run/ai-effect/<name>.sock` and `HOME=/tmp/grok-home`, so
+the token directory is not created in the place.
+
+`lib.mkAiEffectLocalCommand` and `lib.mkAiEffectRemoteCommand` are the
+container prefixes on top of that launcher. `runtime` is one command,
+such as `podman` or `docker`, and `shell` is whatever interpreter that
+container has (`/bin/sh`, bash, zsh, fish, or another path). Neither
+function depends on a shell package, and neither puts the shell on the
+prefix: `ai-effect` appends it. Images, volume layouts, and daemons stay
+with the caller, as the `prepare` script.
+
+Neither command starts or creates the container. The local command is
+`<runtime> exec -i -t -w @cwd <container> --`, plus optional `--user`,
+`HOME`, and forwarded environment variables. The project path is the host
+directory. The caller has to mount that path before the command runs.
+
+The remote prefix is
+`ssh <target> -t <runtime> exec -it <container>`. OpenSSH joins the remote
+command into one string, so the prefix program quotes each argument for a
+bash, zsh, or fish login shell on the target. File tools see an sshfs of
+the container root. The sftp server path is an argument (`sftpServer`),
+run as `<runtime> exec` inside the container. The workdir is `directory`
+when that path exists in the container. Otherwise
+`<runtime> inspect` supplies the bind and volume destinations, and the
+launcher uses the only one that exists. It does not substitute a built-in
+path. Zero or several destinations is an error that lists them.
+
 ## Implementation (Rust, no panics)
 
 Dependencies, kept small on purpose:

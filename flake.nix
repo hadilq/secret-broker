@@ -41,6 +41,13 @@
       homeManagerModules.default = ./nix/hm-module.nix;
       homeManagerModules.secret-broker = ./nix/hm-module.nix;
 
+      # { lib, pkgs } -> { package, name, projectDir, harness, commandName, prefixScript, ... } -> script
+      lib.mkAiEffectCommand = import ./nix/ai-effect-command.nix;
+      # Local `<runtime> exec` launcher. runtime is podman, docker, or another command.
+      lib.mkAiEffectLocalCommand = import ./nix/ai-effect-local.nix;
+      # ssh + `<runtime> exec` for a container that is already running.
+      lib.mkAiEffectRemoteCommand = import ./nix/ai-effect-remote.nix;
+
       checks = forAll (
         pkgs:
         {

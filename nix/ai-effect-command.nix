@@ -1,0 +1,144 @@
+# Launcher for one harness whose tool shell is `ai-effect`.
+#
+# The caller defines the prefix in bash (`prefix=(...)`) and may run a
+# prepare script first (start a container, open a tunnel, mount a
+# directory). This function writes the tool-shell script, starts
+# `ai-effect supervise` with that prefix, and runs the harness inside
+# `ai-effect launch`. The harness can see the project directory, its own
+# binary, the store paths it needs to execute, and `~/.grok/auth.json`
+# when that file exists. It cannot see the rest of the host. Prepare may
+# set `project_mount` to a host directory that should appear at the
+# project path. It may set `root_mount` when that directory should be the
+# whole filesystem, and `container_project` when the workdir inside it is
+# not the host project path. It may also replace `effect_cleanup`, which
+# runs on the way out.
+#
+# `prefixScript` must leave a bash array named `prefix`. `@cwd` and `@tty`
+# in that array are filled in per command. `shellVars` (default `SHELL` and
+# `GROK_SHELL`) are set to the tool-shell script, which selects this
+# project's socket. Shell commands still go through the prefix. The prefix
+# is not jailed: it is the way into the place (podman, docker, ssh, or
+# any other argv). `mkAiEffectLocalCommand` and `mkAiEffectRemoteCommand`
+# build the usual container prefixes. A different place still passes its
+# own `prefixScript`.
+{ lib, pkgs }:
+{
+  package,
+  name,
+  projectDir,
+  harness,
+  commandName,
+  prefixScript,
+  prepare ? null,
+  remoteShell ? "/bin/sh",
+  shellVars ? [
+    "SHELL"
+    "GROK_SHELL"
+  ],
+  # Extra store paths to expose read-only, besides this package, bash,
+  # the CA bundle, and the tool-shell script. A static harness binary is
+  # bound on its own. A dynamic one needs its closure here.
+  runtime ? [ ],
+}:
+let
+  safeName = builtins.match "[A-Za-z0-9._-]+" name;
+  safeVar = var: builtins.match "[A-Za-z_][A-Za-z0-9_]*" var != null;
+  bin = "${package}/bin/ai-effect";
+  # The store path contains "zsh". Grok 1.0.77 keeps a tool shell only when
+  # its path does. This script is still bash; it does not run the zsh package.
+  # Inside the jail the process uid is 0, so $(id -u) is not the host user.
+  # The supervisor still listens on /run/user/<uid>/; this path is only the
+  # bind inside the jail.
+  client = pkgs.writeShellScript "ai-effect-${name}-zsh" ''
+    export AI_EFFECT_SOCKET=/run/ai-effect/${name}.sock
+    exec ${bin} "$@"
+  '';
+  closure = pkgs.closureInfo {
+    rootPaths = [
+      package
+      client
+      pkgs.bash
+      pkgs.cacert
+    ] ++ runtime;
+  };
+in
+assert lib.assertMsg (safeName != null) "mkAiEffectCommand: name must be a single path segment";
+assert lib.assertMsg (lib.all safeVar shellVars)
+  "mkAiEffectCommand: shellVars must be environment variable names";
+pkgs.writeShellScriptBin commandName ''
+  set -euo pipefail
+  effect_cleanup() {
+    true
+  }
+  cleanup() {
+    effect_cleanup || true
+    if [ -n "''${sup:-}" ]; then
+      kill -- -"$sup" 2>/dev/null || kill "$sup" 2>/dev/null || true
+      wait "$sup" 2>/dev/null || true
+    fi
+  }
+  trap cleanup EXIT INT TERM
+  # -m keeps a path that exists only inside the place. /home/dev/src is not
+  # on the host, and readlink -f would abort the launcher before prepare.
+  project=$(readlink -m ${lib.escapeShellArg projectDir})
+  ${lib.optionalString (prepare != null) prepare}
+  if [ -n "''${container_project:-}" ]; then
+    project="$container_project"
+  fi
+  sock="/run/user/$(id -u)/ai-effect-${name}.sock"
+  set -m
+  ${prefixScript}
+  ${bin} supervise \
+    --socket "$sock" \
+    --project "$project" \
+    --shell ${lib.escapeShellArg remoteShell} \
+    -- "''${prefix[@]}" &
+  sup=$!
+  i=0
+  while [ "$i" -lt 100 ]; do
+    if [ -S "$sock" ]; then
+      break
+    fi
+    i=$((i + 1))
+    sleep 0.05
+  done
+  if [ ! -S "$sock" ]; then
+    echo "ai-effect: supervisor did not open $sock" >&2
+    exit 1
+  fi
+  ${lib.concatMapStrings (var: "export ${var}=${client}\n") shellVars}
+  export SSL_CERT_FILE=${pkgs.cacert}/etc/ssl/certs/ca-bundle.crt
+  args=(launch --project "$project")
+  if [ -n "''${root_mount:-}" ]; then
+    args+=(--root "$root_mount")
+  fi
+  if [ -n "''${project_mount:-}" ]; then
+    args+=(--mount "$project_mount")
+  elif [ -z "''${root_mount:-}" ]; then
+    args+=(--mount "$project")
+  fi
+  while IFS= read -r store_path; do
+    if [ -n "$store_path" ]; then
+      args+=(--ro-bind "$store_path" "$store_path")
+    fi
+  done < ${closure}/store-paths
+  if [ -e /etc/resolv.conf ]; then
+    args+=(--ro-bind /etc/resolv.conf /etc/resolv.conf)
+  fi
+  if [ -e /etc/ssl/certs/ca-certificates.crt ]; then
+    args+=(--ro-bind /etc/ssl/certs/ca-certificates.crt /etc/ssl/certs/ca-certificates.crt)
+  fi
+  host_token="''${HOME:-}/.grok/auth.json"
+  if [ -n "''${root_mount:-}" ]; then
+    # The container store and /home are not writable. The token directory
+    # is created on the private /tmp, not inside the container.
+    export HOME=/tmp/grok-home
+  fi
+  token="''${HOME:-}/.grok/auth.json"
+  if [ -f "$host_token" ]; then
+    args+=(--ro-bind "$host_token" "$token")
+  fi
+  args+=(--bind "$sock" "/run/ai-effect/${name}.sock")
+  args+=(-- ${harness} "$@")
+  ${bin} "''${args[@]}"
+''
