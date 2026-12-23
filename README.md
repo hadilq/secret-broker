@@ -620,19 +620,23 @@ The launcher binds the tool shell, bash, the CA bundle, and
 the token directory is not created in the place.
 
 `lib.mkAiEffectLocalCommand` and `lib.mkAiEffectRemoteCommand` are the
-container prefixes on top of that launcher. `runtime` is one command,
-such as `podman` or `docker`, and `shell` is whatever interpreter that
-container has (`/bin/sh`, bash, zsh, fish, or another path). Neither
-function depends on a shell package, and neither puts the shell on the
-prefix: `ai-effect` appends it. Images, volume layouts, and daemons stay
-with the caller, as the `prepare` script.
+generic container prefixes. `runtime` is one command with the same flags
+as `podman` or `docker`, and `shell` is whatever interpreter that place
+has (`/bin/sh`, bash, zsh, fish, or another path). Named helpers fix the
+runtime: `mkAiEffectPodmanCommand`, `mkAiEffectDockerCommand`,
+`mkAiEffectSshPodmanCommand`, and `mkAiEffectSshDockerCommand`.
+`mkAiEffectSshCommand` is ssh to a directory, with no container. None of
+them depend on a shell package, and none put the shell on the prefix:
+`ai-effect` appends it. Images, volume layouts, and daemons stay with the
+caller.
 
-Neither command starts or creates the container. The local command is
-`<runtime> exec -i -t -w @cwd <container> --`, plus optional `--user`,
-`HOME`, and forwarded environment variables. The project path is the host
-directory. The caller has to mount that path before the command runs.
+None of these commands start or create a container or a remote session.
+The local command is `<runtime> exec -i -t -w @cwd <container> --`, plus
+optional `--user`, `HOME`, and forwarded environment variables. The
+project path is the host directory. The caller has to mount that path
+before the command runs.
 
-The remote prefix is
+The remote container prefix is
 `ssh <target> -t <runtime> exec -it <container>`. OpenSSH joins the remote
 command into one string, so the prefix program quotes each argument for a
 bash, zsh, or fish login shell on the target. File tools see an sshfs of
@@ -642,6 +646,10 @@ when that path exists in the container. Otherwise
 `<runtime> inspect` supplies the bind and volume destinations, and the
 launcher uses the only one that exists. It does not substitute a built-in
 path. Zero or several destinations is an error that lists them.
+
+`mkAiEffectSshCommand` uses `ssh <target> -t` and `cd` to the command's
+working directory. File tools see an sshfs of `directory` and nothing else
+on that machine. `directory` has to exist on the target.
 
 ## Implementation (Rust, no panics)
 

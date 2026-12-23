@@ -43,10 +43,37 @@
 
       # { lib, pkgs } -> { package, name, projectDir, harness, commandName, prefixScript, ... } -> script
       lib.mkAiEffectCommand = import ./nix/ai-effect-command.nix;
-      # Local `<runtime> exec` launcher. runtime is podman, docker, or another command.
+      # Local `<runtime> exec`. runtime is one command with podman/docker exec flags.
       lib.mkAiEffectLocalCommand = import ./nix/ai-effect-local.nix;
       # ssh + `<runtime> exec` for a container that is already running.
       lib.mkAiEffectRemoteCommand = import ./nix/ai-effect-remote.nix;
+      # ssh to a directory. No container.
+      lib.mkAiEffectSshCommand = import ./nix/ai-effect-ssh.nix;
+      # The runtime is part of the name. A passed `runtime` attribute is dropped.
+      lib.mkAiEffectPodmanCommand =
+        { lib, pkgs }:
+        args:
+        import ./nix/ai-effect-local.nix { inherit lib pkgs; } (
+          builtins.removeAttrs args [ "runtime" ] // { runtime = "podman"; }
+        );
+      lib.mkAiEffectDockerCommand =
+        { lib, pkgs }:
+        args:
+        import ./nix/ai-effect-local.nix { inherit lib pkgs; } (
+          builtins.removeAttrs args [ "runtime" ] // { runtime = "docker"; }
+        );
+      lib.mkAiEffectSshPodmanCommand =
+        { lib, pkgs }:
+        args:
+        import ./nix/ai-effect-remote.nix { inherit lib pkgs; } (
+          builtins.removeAttrs args [ "runtime" ] // { runtime = "podman"; }
+        );
+      lib.mkAiEffectSshDockerCommand =
+        { lib, pkgs }:
+        args:
+        import ./nix/ai-effect-remote.nix { inherit lib pkgs; } (
+          builtins.removeAttrs args [ "runtime" ] // { runtime = "docker"; }
+        );
 
       checks = forAll (
         pkgs:

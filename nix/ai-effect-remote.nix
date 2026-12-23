@@ -37,6 +37,7 @@
 }:
 let
   mkAiEffectCommand = import ./ai-effect-command.nix { inherit lib pkgs; };
+  sshExec = import ./ai-effect-ssh-exec.nix { inherit pkgs; };
   word = s: builtins.match "[^ \t\n]+" s != null;
   # Quote one word for bash, zsh, and fish: 'it'\''s'
   quoteRemote = s: "'${lib.replaceStrings [ "'" ] [ "'\\''" ] s}'";
@@ -47,32 +48,6 @@ let
     container
     sftpServer
   ];
-  # Program of the prefix. Absolute, so supervise will exec it.
-  sshExec = pkgs.writeShellScript "ai-effect-ssh-exec" ''
-    set -euo pipefail
-    force_tty=0
-    ssh_opts=()
-    while [[ $# -gt 0 ]]; do
-      case "$1" in
-        --) shift; break ;;
-        -t) force_tty=1; shift ;;
-        *) ssh_opts+=("$1"); shift ;;
-      esac
-    done
-    if [[ $# -eq 0 || ''${#ssh_opts[@]} -eq 0 ]]; then
-      echo "ai-effect-ssh-exec: need a destination and a remote command" >&2
-      exit 2
-    fi
-    quoted=
-    for arg in "$@"; do
-      quoted+=" $(printf "'%s'" "''${arg//\'/\'\\\'\'}")"
-    done
-    if [[ $force_tty -eq 1 ]]; then
-      exec ssh -t "''${ssh_opts[@]}" "$quoted"
-    else
-      exec ssh -T "''${ssh_opts[@]}" "$quoted"
-    fi
-  '';
   timeout = toString connectTimeout;
   targetArg = lib.escapeShellArg target;
   containerArg = lib.escapeShellArg container;
