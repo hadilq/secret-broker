@@ -99,6 +99,32 @@
         };
       });
 
+      # nix run .#release -- 0.3.0
+      # Rewrites both crate versions, commits, and tags v0.3.0.
+      # --dry-run writes nothing. --push sends the branch and the tag.
+      apps = forAll (pkgs: {
+        release = {
+          type = "app";
+          meta.description = "Bump the crate version, commit, and tag";
+          program = pkgs.lib.getExe (
+            pkgs.writeShellApplication {
+              name = "secret-broker-release";
+              runtimeInputs = [
+                pkgs.git
+                pkgs.gnupg
+                pkgs.cargo
+                pkgs.rustc
+                pkgs.gawk
+                pkgs.gnused
+              ];
+              text = ''
+                exec bash ${./scripts/release.sh} "$@"
+              '';
+            }
+          );
+        };
+      });
+
       formatter = forAll (pkgs: pkgs.nixfmt-tree);
     };
 }

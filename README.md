@@ -745,4 +745,10 @@ nix develop
 cargo clippy --all-targets -- -D warnings && cargo test
 nix flake check -L                         # package + tests, clippy, NixOS VM test (needs KVM)
 scripts/gen-testdata.sh                    # regenerate sops fixtures (throwaway age key)
+nix run .#release -- 0.3.0                 # bump both crates, commit, tag v0.3.0
 ```
+
+`nix run .#release` needs a clean checkout. It sets the same version on
+`secret-broker` and `secret-broker-dialog`, updates `Cargo.lock`, commits
+those files, and creates an annotated tag. It does not push. `--dry-run`
+prints the plan. `--push` pushes the branch and the tag.
