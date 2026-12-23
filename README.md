@@ -739,6 +739,10 @@ artifact. A third job runs on a macOS (Apple silicon) runner: clippy and
 the tests for `aarch64-darwin`, the daemon tests on the real filesystem (they
 fail the job if they skip), and checks that the Linux-only parts refuse
 cleanly. Actions are pinned to commit SHAs; no secrets or tokened caches.
+Ubuntu's AppArmor otherwise denies mount and pid namespaces inside the
+user namespace `ai-effect` creates, and the package tests fail with
+`unshare pid: Operation not permitted`. The Linux jobs set
+`kernel.apparmor_restrict_unprivileged_userns=0` before building.
 
 ```sh
 nix develop
