@@ -693,7 +693,7 @@ pub fn run(profile: &str, args: &[String], force_stdin: bool, no_stdin: bool) ->
 #[allow(clippy::unwrap_used, clippy::panic)]
 mod tests {
     use super::*;
-    use std::os::unix::fs::PermissionsExt;
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
     use std::os::unix::net::UnixListener;
     use std::path::PathBuf;
 
@@ -707,21 +707,28 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         let p = dir.join("evil.sock");
         let lis = UnixListener::bind(&p).unwrap();
+        // 0660, same as systemd SocketMode and the daemon's bind umask.
+        // Set it on this inode. Changing the process umask races other
+        // tests: 0117 makes their new directories unsearchable, and the
+        // next create fails with EACCES.
+        let mut perm = std::fs::metadata(&p).unwrap().permissions();
+        perm.set_mode(0o660);
+        std::fs::set_permissions(&p, perm).unwrap();
         (p, lis)
     }
 
     #[test]
     fn user_owned_socket_outside_run_is_refused() {
         let (p, lis) = temp_sock();
-        // Same as systemd SocketMode=0660: group-writable is required so
-        // allowed users can connect. That must not be treated as untrusted.
-        let mut perm = std::fs::metadata(&p).unwrap().permissions();
-        perm.set_mode(0o660);
-        std::fs::set_permissions(&p, perm).unwrap();
+        // Group-writable, like systemd SocketMode=0660, must not be treated
+        // as untrusted. World-writable would. macOS may leave the bind-time
+        // mode in place; that is still fine when the other-write bit is off.
+        let mode = std::fs::metadata(&p).unwrap().mode() & 0o777;
+        assert!(mode & 0o002 == 0, "socket mode {mode:o} is world-writable");
         let path = p.to_string_lossy().into_owned();
-        let t = std::thread::spawn(move || {
-            let _ = lis.accept();
-        });
+        // Leave the connection queued on `lis`. Accepting and dropping the
+        // peer makes macOS LOCAL_PEERPID return ENOTCONN, which is not the
+        // user-owned refusal this checks.
         let s = UnixStream::connect(&path).unwrap();
         let err = verify_broker_peer(&path, &s).unwrap_err().to_string();
         assert!(
@@ -733,7 +740,7 @@ mod tests {
             "0660 is how the real broker socket is mode'd: {err}"
         );
         drop(s);
-        let _ = t.join();
+        drop(lis);
         let _ = std::fs::remove_dir_all(p.parent().unwrap());
     }
 
