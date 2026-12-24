@@ -642,9 +642,13 @@ caller.
 
 None of these commands start or create a container or a remote session.
 The local command is `<runtime> exec -i -t -w @cwd <container> --`, plus
-optional `--user`, `HOME`, and forwarded environment variables. The
-project path is the host directory. The caller has to mount that path
-before the command runs.
+optional `--user`, `HOME`, and forwarded environment variables. File tools
+see an sshfs of the container root. The sftp server path is an argument
+(`sftpServer`), run as `<runtime> exec` inside the container. The workdir
+is `directory` when that path exists in the container. Otherwise it is
+`projectDir` when the container has that same path, or the bind whose
+source is `projectDir`. Zero or several destinations is an error that
+lists them.
 
 The remote container prefix is
 `ssh <target> -t <runtime> exec -it <container>`. OpenSSH joins the remote
