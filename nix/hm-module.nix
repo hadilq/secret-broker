@@ -17,10 +17,26 @@ let
     ++ [ "--size" (toString dcfg.size) ]
   );
 
+  # Same path the NixOS module installs. The broker trusts that symlink,
+  # not whatever store path this home-manager generation built.
+  prompterLink = "/run/secret-broker/prompter";
+
+  # Prefer the broker's dialog. Fall back to our build when the NixOS link
+  # is absent (no system module, or it has not been switched yet).
+  runDialog = pkgs.writeShellScript "secret-broker-dialog-run" ''
+    set -eu
+    trusted=${prompterLink}
+    if [ -x "$trusted" ]; then
+      exec "$trusted" "$@"
+    fi
+    exec ${lib.escapeShellArg "${dcfg.package}/bin/secret-broker-dialog"} "$@"
+  '';
+
   # gpg-agent's pinentry: the same dialog; pinentry-curses when there is no
   # Wayland display (tty login, ssh).
   dialogPinentry = pkgs.writeShellScriptBin "pinentry-secret-broker" ''
-    exec ${dcfg.package}/bin/secret-broker-dialog pinentry \
+    set -eu
+    exec ${runDialog} pinentry \
       --fallback ${pkgs.pinentry-curses}/bin/pinentry-curses ${fontArgs} "$@"
   '';
 
@@ -92,7 +108,10 @@ in
           run; you approve with your PIN, a security-key touch or a finger.
           It only collects input: the broker verifies everything. It runs from
           systemd, never inside ai-run, and the broker refuses dialogs from
-          sandboxes.
+          sandboxes. The service execs `/run/secret-broker/prompter` (the
+          binary the NixOS broker trusts) when that symlink exists. This
+          generation's own dialog is a different store path and cannot
+          register, so it is only the fallback.
         '';
       };
       package = mkOption {
@@ -152,11 +171,12 @@ in
           Description = "secret-broker approval dialog";
           PartOf = [ "graphical-session.target" ];
           After = [ "graphical-session.target" ];
-          # restart on `home-manager switch` whenever the dialog changes
-          X-Restart-Triggers = [ "${dcfg.package}" ];
+          # Restart when our launcher changes. The NixOS symlink is followed
+          # at exec time; a system rebuild restarts this unit itself.
+          X-Restart-Triggers = [ "${dcfg.package}" "${runDialog}" ];
         };
         Service = {
-          ExecStart = "${dcfg.package}/bin/secret-broker-dialog prompter ${fontArgs}";
+          ExecStart = "${runDialog} prompter ${fontArgs}";
           Restart = "always";
           RestartSec = 3;
           LimitCORE = 0;

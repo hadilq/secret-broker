@@ -198,10 +198,20 @@ programs.secret-broker.enable = true;
 # programs.secret-broker.dialog.enable = true;   # default; approval dialog user service
 ```
 
-`home-manager switch` restarts the dialog service when the dialog changes,
+`home-manager switch` restarts the dialog service when that unit changes,
 and, with `gpgAgent.recommended`, reloads a running gpg-agent when the
 pinentry changes (gpg-agent otherwise keeps launching the old pinentry until
 it's restarted; by hand that's `gpgconf --kill gpg-agent`).
+
+The dialog that may register is the NixOS one. The broker's
+`approval.prompter_exe` is `/run/secret-broker/prompter`, a root-owned
+symlink to `services.secret-broker.dialogPackage`, resolved on every
+registration. The user service execs that symlink. Home Manager's own
+build is a different store path; the broker refuses it, and no popup
+appears. A refused dialog replaces itself with the binary the broker
+named when that file is a root-owned executable in `/nix/store`. Update
+the NixOS generation to change which dialog is trusted. A home-manager
+update alone does not.
 
 ### The secrets file
 

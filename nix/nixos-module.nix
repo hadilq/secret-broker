@@ -9,6 +9,12 @@ let
     configFile
     ;
   auditCfg = cfg.audit;
+
+  # The broker allows exactly one dialog binary. Home Manager builds its own
+  # copy (a different store path) and is refused, so no approval popup appears.
+  # This root-owned symlink is the path the broker trusts. It is resolved on
+  # every registration. The user service execs it.
+  prompterLink = "/run/secret-broker/prompter";
 in
 {
   imports = [ ./options.nix ];
@@ -42,8 +48,16 @@ in
     # `secret-broker log` reads the file directly (group read).
     environment.variables.SECRET_BROKER_AUDIT_DIR = lib.mkIf auditCfg.enable auditCfg.directory;
 
+    # Schema default is the dialog's store path. That path changes whenever
+    # home-manager rebuilds the dialog, and the broker then refuses it.
+    services.secret-broker.approval.prompterExe = lib.mkDefault prompterLink;
+
     systemd.tmpfiles.rules =
       [
+        # Root-owned. The user service execs the symlink; the accounts that
+        # talk to the broker must not be able to replace it.
+        "d /run/secret-broker 0755 root root - -"
+        "L+ ${prompterLink} - - - - ${cfg.dialogPackage}/bin/secret-broker-dialog"
         # Traverse-only state dir so sb-* can reach their home, not list siblings
         # or open auth/. The broker has no CAP_CHOWN; these directories must
         # already be owned correctly. `z` fixes a leftover 0700 from older units.
@@ -157,6 +171,31 @@ in
         message = "services.secret-broker.approval.pam: invalid service name";
       }
     ];
+
+    # Point the link at this generation before the broker restarts, and
+    # restart a running user dialog so it is not still the previous binary.
+    system.activationScripts.secret-broker-prompter = {
+      deps = [ "etc" "users" ];
+      text = ''
+        mkdir -p /run/secret-broker
+        ln -sfn ${lib.escapeShellArg "${cfg.dialogPackage}/bin/secret-broker-dialog"} ${prompterLink}
+        target=$(readlink -f ${prompterLink} 2>/dev/null || true)
+        stamp=/var/lib/secret-broker/prompter-target
+        prev=
+        if [ -f "$stamp" ]; then prev=$(cat "$stamp"); fi
+        if [ -n "$target" ] && [ "$target" != "$prev" ]; then
+          mkdir -p /var/lib/secret-broker
+          printf '%s\n' "$target" > "$stamp"
+          chmod 644 "$stamp"
+          ${lib.concatMapStrings (u: ''
+            uid=$(id -u ${lib.escapeShellArg u} 2>/dev/null || true)
+            if [ -n "$uid" ] && [ -S "/run/user/$uid/systemd/private" ]; then
+              XDG_RUNTIME_DIR="/run/user/$uid" ${pkgs.systemd}/bin/systemctl --user --machine=${lib.escapeShellArg "${u}@"} try-restart secret-broker-dialog.service || true
+            fi
+          '') cfg.users}
+        fi
+      '';
+    };
 
     # Security keys: give the broker's group access next to systemd's uaccess
     # ACL (your desktop session keeps access through the ACL).

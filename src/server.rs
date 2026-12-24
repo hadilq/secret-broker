@@ -374,6 +374,11 @@ impl Server {
     }
 
     /// `want` empty means "do not check" (unpackaged / tests).
+    ///
+    /// A symlink is resolved on every check. The NixOS module sets
+    /// `prompter_exe` to `/run/secret-broker/prompter`, so a rebuild that
+    /// only moves that link is picked up without restarting the broker.
+    /// `/proc/<pid>/exe` is already the canonical store path.
     fn exe_matches(got: &str, want: &str) -> bool {
         if want.is_empty() {
             return true;
@@ -1948,6 +1953,27 @@ mod tests {
         assert!(Server::exe_matches("/bin/sh (deleted)", "/bin/sh"));
         assert!(!Server::exe_matches("/bin/bash", "/bin/sh"));
         assert!(!Server::exe_matches("/nonexistent-a", "/nonexistent-b"));
+    }
+
+    #[test]
+    fn exe_matches_follows_a_symlink_to_the_real_binary() {
+        let dir = std::env::temp_dir().join(format!("sb-exe-link-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let real = dir.join("secret-broker-dialog");
+        std::fs::write(&real, b"x").unwrap();
+        let link = dir.join("prompter");
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+        let got = std::fs::canonicalize(&real).unwrap();
+        assert!(Server::exe_matches(
+            &got.to_string_lossy(),
+            &link.to_string_lossy()
+        ));
+        assert!(!Server::exe_matches(
+            "/nix/store/other-secret-broker-dialog/bin/secret-broker-dialog",
+            &link.to_string_lossy()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

@@ -152,7 +152,11 @@ in
       type = types.package;
       default = pkgs.callPackage ./dialog.nix { };
       defaultText = literalExpression "secret-broker-dialog";
-      description = "Approval dialog binary; used as the default `approval.prompterExe`.";
+      description = ''
+        Approval dialog binary. On NixOS, `approval.prompterExe` defaults to
+        `/run/secret-broker/prompter`, a root-owned symlink to this package,
+        so a home-manager rebuild cannot register a different store path.
+      '';
     };
 
     secretsFile = mkOption {
@@ -305,7 +309,11 @@ in
         description = ''
           Absolute path of the only binary allowed to register as the approval
           dialog. That process is the only client sent the anti-phishing phrase.
-          `null` disables the check (protocol-level tests).
+          The NixOS module sets this to `/run/secret-broker/prompter` (a symlink
+          to `dialogPackage`, resolved on every registration) instead of this
+          store path. A store path goes stale when home-manager ships another
+          build, and the popup then never appears. `null` disables the check
+          (protocol-level tests).
         '';
       };
       clientExe = mkOption {

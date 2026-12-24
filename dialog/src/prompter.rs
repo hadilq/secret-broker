@@ -6,7 +6,10 @@ use crate::{procinfo, Opts};
 use secret_broker::proto::{self, Answer, Caller, Owner, Prompt, Request, Response, SessionInfo};
 use std::io::Write;
 use std::os::fd::AsRawFd;
+use std::os::unix::fs::MetadataExt;
 use std::os::unix::net::UnixStream;
+use std::os::unix::process::CommandExt;
+use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 fn send(s: &mut UnixStream, kind: &str, id: u64) -> Result<(), String> {
@@ -386,12 +389,69 @@ fn session(opts: &Opts) -> Result<(), String> {
     }
 }
 
+/// Path from `approval dialog must be PATH (this process is ...)`.
+fn prompter_required_path(err: &str) -> Option<&str> {
+    let rest = err.strip_prefix("broker refused: ").unwrap_or(err);
+    let rest = rest.strip_prefix("approval dialog must be ")?;
+    let path = rest.split(" (this process is ").next()?;
+    if path.starts_with('/') && !path.contains('\n') && !path.contains('\0') {
+        Some(path)
+    } else {
+        None
+    }
+}
+
+/// The broker names one binary. Follow it only when it is a root-owned,
+/// non-writable executable in the Nix store, and it is not this process.
+/// A same-user file, or a path outside the store, is ignored.
+fn trusted_store_exe(path: &Path) -> Option<PathBuf> {
+    let canon = std::fs::canonicalize(path).ok()?;
+    let text = canon.to_str()?;
+    let rest = text.strip_prefix("/nix/store/")?;
+    if rest.is_empty() || rest.starts_with('/') {
+        return None;
+    }
+    let meta = std::fs::metadata(&canon).ok()?;
+    if !meta.is_file() || meta.uid() != 0 {
+        return None;
+    }
+    let mode = meta.mode();
+    if (mode & 0o022) != 0 || (mode & 0o111) == 0 {
+        return None;
+    }
+    let me = std::env::current_exe().ok()?;
+    let me = std::fs::canonicalize(&me).unwrap_or(me);
+    if me == canon {
+        return None;
+    }
+    Some(canon)
+}
+
+fn adopt_trusted_dialog(err: &str) -> Option<PathBuf> {
+    trusted_store_exe(Path::new(prompter_required_path(err)?))
+}
+
+fn exec_dialog(bin: &Path) -> std::io::Error {
+    let mut args = std::env::args_os();
+    let _argv0 = args.next();
+    let rest: Vec<std::ffi::OsString> = args.collect();
+    std::process::Command::new(bin).args(rest).exec()
+}
+
 pub fn run(opts: &Opts) -> std::process::ExitCode {
     let mut delay = 1u64;
     loop {
         let started = Instant::now();
         if let Err(e) = session(opts) {
             eprintln!("secret-broker-dialog: {e}");
+            if let Some(bin) = adopt_trusted_dialog(&e) {
+                eprintln!(
+                    "secret-broker-dialog: this build is not the broker's dialog; switching to {}",
+                    bin.display()
+                );
+                let err = exec_dialog(&bin);
+                eprintln!("secret-broker-dialog: could not switch: {err}");
+            }
         }
         if started.elapsed() > Duration::from_secs(30) {
             delay = 1;
@@ -399,5 +459,55 @@ pub fn run(opts: &Opts) -> std::process::ExitCode {
         let _ = std::io::stderr().flush();
         std::thread::sleep(Duration::from_secs(delay));
         delay = delay.saturating_mul(2).min(30);
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod tests {
+    use super::*;
+    use std::os::unix::fs::PermissionsExt;
+
+    #[test]
+    fn required_path_is_taken_from_the_refusal() {
+        let err = "broker refused: approval dialog must be /nix/store/jx4-secret-broker-dialog-0.2.0/bin/secret-broker-dialog (this process is /nix/store/2p93-secret-broker-dialog-0.3.0/bin/secret-broker-dialog)";
+        assert_eq!(
+            prompter_required_path(err),
+            Some("/nix/store/jx4-secret-broker-dialog-0.2.0/bin/secret-broker-dialog")
+        );
+        assert_eq!(
+            prompter_required_path(
+                "approval dialog must be /nix/store/only/bin/secret-broker-dialog (this process is unknown)"
+            ),
+            Some("/nix/store/only/bin/secret-broker-dialog")
+        );
+        assert_eq!(
+            prompter_required_path("broker refused: permission denied"),
+            None
+        );
+        assert_eq!(
+            prompter_required_path(
+                "approval dialog must be relative/bin (this process is /bin/other)"
+            ),
+            None
+        );
+    }
+
+    #[test]
+    fn a_user_owned_or_non_store_binary_is_not_adopted() {
+        let dir = std::env::temp_dir().join(format!("sb-dlg-trust-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let bin = dir.join("secret-broker-dialog");
+        std::fs::write(&bin, b"#!/bin/sh\n").unwrap();
+        let mut perms = std::fs::metadata(&bin).unwrap().permissions();
+        perms.set_mode(0o755);
+        std::fs::set_permissions(&bin, perms).unwrap();
+        assert!(trusted_store_exe(&bin).is_none());
+        assert!(trusted_store_exe(Path::new(
+            "/nix/store/does-not-exist/bin/secret-broker-dialog"
+        ))
+        .is_none());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
