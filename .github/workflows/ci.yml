@@ -19,6 +19,18 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  no-halt:
+    name: no halt after initiation
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: cachix/install-nix-action@bb0495a1086c46893eee56f32fd192dfe4a15bb9 # v32.0.0
+      - name: Reject panic, exit, thread::spawn and Instant::elapsed outside tests
+        run: nix build --no-link -L .#checks.x86_64-linux.no-halt
+
   checks:
     name: eval, clippy, unit/integration tests, packages
     runs-on: ubuntu-24.04

@@ -426,7 +426,7 @@ pub fn approve_tty(ttl_seconds: Option<u64>) -> Result<Status> {
                     let writer = std::sync::Arc::clone(&writer);
                     let id = pr.id;
                     let mut reader = input.try_clone()?;
-                    std::thread::spawn(move || loop {
+                    if crate::runtime::spawn("pin-read", move || loop {
                         // echo is already off for the whole approval
                         let Ok(line) = reader.line(false) else { return };
                         if let Input::Tty(f) = &mut reader {
@@ -445,7 +445,11 @@ pub fn approve_tty(ttl_seconds: Option<u64>) -> Result<Status> {
                         if sent.is_err() {
                             return;
                         }
-                    });
+                    })
+                    .is_none()
+                    {
+                        return Err(Error::msg("could not read the PIN"));
+                    }
                 }
             }
             "update" => {
@@ -646,7 +650,7 @@ pub fn run(profile: &str, args: &[String], force_stdin: bool, no_stdin: bool) ->
     }
     if fwd {
         let mut w = s.try_clone()?;
-        std::thread::spawn(move || {
+        if crate::runtime::spawn("stdin", move || {
             let mut stdin = std::io::stdin().lock();
             let mut buf = vec![0u8; 32 * 1024];
             loop {
@@ -663,7 +667,13 @@ pub fn run(profile: &str, args: &[String], force_stdin: bool, no_stdin: bool) ->
                     }
                 }
             }
-        });
+        })
+        .is_none()
+        {
+            // The command is already accepted. End its stdin instead of
+            // leaving it blocked, and keep copying its output.
+            let _ = proto::write_frame(&mut s, proto::T_STDIN_EOF, &[]);
+        }
     }
     let mut out = std::io::stdout();
     let mut err = std::io::stderr();

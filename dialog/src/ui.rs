@@ -282,7 +282,7 @@ impl Ui {
         // Get the first configure.
         let start = Instant::now();
         while !ui.app.configured {
-            if start.elapsed() > Duration::from_secs(5) {
+            if secret_broker::runtime::since(start) > Duration::from_secs(5) {
                 return Err("compositor did not configure the dialog".into());
             }
             ui.queue
@@ -883,7 +883,7 @@ impl App {
                 }
             }
         }
-        if err.is_none() && !done && p.started.elapsed() > PASTE_TIMEOUT {
+        if err.is_none() && !done && secret_broker::runtime::since(p.started) > PASTE_TIMEOUT {
             err = Some("the clipboard owner didn't answer");
         }
         if err.is_none() && !done {

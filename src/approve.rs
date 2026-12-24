@@ -10,6 +10,7 @@
 //!   public key configured in the (root-owned) NixOS config.
 //! - PAM: success is the helper's exit status; the service file is root-owned.
 
+use crate::bail;
 use crate::config::{Fido2Config, Fido2Credential, PamMethod};
 use crate::error::{Error, Result};
 use base64::engine::general_purpose::STANDARD as B64;
@@ -235,7 +236,7 @@ impl Hw {
             Arc::clone(&self.pids),
             self.tx.clone(),
         );
-        std::thread::spawn(move || {
+        if crate::runtime::spawn("fido2", move || {
             let mut said_insert = false;
             while !stop.load(Ordering::SeqCst) {
                 let devs = match run(
@@ -265,7 +266,7 @@ impl Hw {
                         Arc::clone(&pids),
                         rtx.clone(),
                     );
-                    std::thread::spawn(move || {
+                    let _ = crate::runtime::spawn("fido2-key", move || {
                         for cred in creds.iter() {
                             if matches!(job.assert_one(&pids, &stop, &dev, cred), Ok(true)) {
                                 let _ = rtx.send(true);
@@ -283,7 +284,11 @@ impl Hw {
                 }
                 std::thread::sleep(Duration::from_millis(700));
             }
-        });
+        })
+        .is_none()
+        {
+            bail!("could not start the security-key check");
+        }
         Ok(())
     }
 
@@ -296,8 +301,12 @@ impl Hw {
             self.tx.clone(),
         );
         let (m, helper, user) = (m.clone(), helper.to_path_buf(), user.to_string());
-        std::thread::spawn(move || {
-            for attempt in 1..=m.retries {
+        let note = self.tx.clone();
+        let name = m.name.clone();
+        if crate::runtime::spawn("pam", move || {
+            // `1..=0` panics, and a zero retry count must just do nothing.
+            let mut attempt = 1u32;
+            while attempt <= m.retries {
                 let res = run(
                     &pids,
                     &stop,
@@ -322,8 +331,15 @@ impl Hw {
                 };
                 let _ = tx.send(HwEvent::Info(msg));
                 std::thread::sleep(Duration::from_millis(500));
+                attempt = attempt.saturating_add(1);
             }
-        });
+        })
+        .is_none()
+        {
+            let _ = note.send(HwEvent::Info(format!(
+                "{name}: could not start the check"
+            )));
+        }
     }
 }
 

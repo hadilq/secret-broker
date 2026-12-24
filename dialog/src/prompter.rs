@@ -301,7 +301,7 @@ fn handle(opts: &Opts, s: &mut UnixStream, p: &Prompt) -> Result<(), String> {
     let fd = s.as_raw_fd();
     let mut closing: Option<Instant> = None;
     loop {
-        if closing.is_some_and(|t| t.elapsed() > Duration::from_millis(1600)) {
+        if closing.is_some_and(|t| secret_broker::runtime::since(t) > Duration::from_millis(1600)) {
             return Ok(());
         }
         match ui.wait(Some(fd))? {
@@ -453,7 +453,7 @@ pub fn run(opts: &Opts) -> std::process::ExitCode {
                 eprintln!("secret-broker-dialog: could not switch: {err}");
             }
         }
-        if started.elapsed() > Duration::from_secs(30) {
+        if secret_broker::runtime::since(started) > Duration::from_secs(30) {
             delay = 1;
         }
         let _ = std::io::stderr().flush();

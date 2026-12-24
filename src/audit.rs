@@ -223,6 +223,23 @@ impl Audit {
         }
     }
 
+    /// Open the log now, so a missing or unwritable directory is reported at
+    /// initiation. Later write failures are still logged by `record` and do
+    /// not stop the caller.
+    pub fn probe(&self) {
+        if !self.cfg.enable {
+            return;
+        }
+        let mut inner = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+        if let Err(e) = self.ensure_file(&mut inner) {
+            eprintln!(
+                "warning: audit log {} is not writable ({e}); events will be dropped until it is",
+                self.cfg.directory
+            );
+            inner.file = None;
+        }
+    }
+
     pub fn disabled() -> Audit {
         Audit::open(AuditConfig {
             enable: false,

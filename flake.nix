@@ -82,6 +82,8 @@
           clippy = pkgs.callPackage ./nix/clippy.nix {
             secret-broker = self.packages.${pkgs.stdenv.hostPlatform.system}.default;
           };
+          # Non-test code must not panic or exit after initiation.
+          no-halt = pkgs.callPackage ./nix/no-halt.nix { };
         }
         // linuxOnly pkgs {
           dialog = self.packages.${pkgs.stdenv.hostPlatform.system}.secret-broker-dialog;

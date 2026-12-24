@@ -142,7 +142,7 @@ impl Channel {
     fn new(stream: &UnixStream, uid: u32, pid: i32) -> Result<Self> {
         let mut rd = stream.try_clone()?;
         let (tx, rx) = mpsc::channel();
-        std::thread::spawn(move || loop {
+        if crate::runtime::spawn("approval", move || loop {
             let (t, p) = match proto::read_frame(&mut rd) {
                 Ok(f) => f,
                 Err(_) => return,
@@ -167,7 +167,11 @@ impl Channel {
             if tx.send(msg).is_err() {
                 return;
             }
-        });
+        })
+        .is_none()
+        {
+            bail!("could not read the approval channel");
+        }
         Ok(Channel {
             uid,
             pid,
@@ -224,6 +228,12 @@ pub struct Server {
     execs: Arc<Mutex<Option<exechelp::Helper>>>,
 }
 
+fn ensure_dir(path: &Path, mode: u32) -> Result<()> {
+    std::fs::create_dir_all(path).map_err(|e| Error::from(e).context(path.display()))?;
+    sys::chmod(path, mode)?;
+    Ok(())
+}
+
 fn lock_state(m: &Mutex<State>) -> MutexGuard<'_, State> {
     m.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
 }
@@ -277,18 +287,19 @@ impl Server {
         let state_dir = Path::new(&cfg.state_dir);
         // 0711: profile uids can traverse to their own home, not list or
         // read auth/. systemd StateDirectoryMode may leave an older 0700
-        // directory unchanged.
-        let _ = std::fs::create_dir_all(state_dir);
-        let _ = sys::chmod(state_dir, 0o711);
+        // directory unchanged. Failure here stops initiation: PIN storage
+        // and profile homes both assume these directories.
+        ensure_dir(state_dir, 0o711)?;
         let homes = state_dir.join("home");
-        let _ = std::fs::create_dir_all(&homes);
-        let _ = sys::chmod(&homes, 0o711);
+        ensure_dir(&homes, 0o711)?;
         let auth = state_dir.join("auth");
-        let _ = std::fs::create_dir_all(&auth);
-        let _ = sys::chmod(&auth, 0o700);
+        ensure_dir(&auth, 0o700)?;
         let pin_path = auth.join("pin");
         let helper = std::env::current_exe().unwrap_or_else(|_| PathBuf::from("secret-broker"));
         let audit = Audit::open(cfg.audit.clone());
+        // A missing audit file is not fatal: events are still sent to the
+        // journal, and `record` logs the problem instead of stopping us.
+        audit.probe();
         Ok(Arc::new(Server {
             cfg,
             allowed,
@@ -480,7 +491,10 @@ impl Server {
             match conn {
                 Ok(stream) => {
                     let srv = Arc::clone(self);
-                    std::thread::spawn(move || srv.handle(stream, restricted));
+                    // A failed spawn drops this connection. The listener stays up.
+                    let _ = crate::runtime::spawn("connection", move || {
+                        srv.handle(stream, restricted);
+                    });
                 }
                 Err(e) => {
                     log(format!("accept: {e}"));
@@ -788,7 +802,7 @@ impl Server {
             st.generation
         };
         let srv = Arc::clone(self);
-        std::thread::spawn(move || {
+        if crate::runtime::spawn("session-ttl", move || {
             std::thread::sleep(ttl_dur);
             let mut st = lock_state(&srv.state);
             if st.generation != generation || st.secrets.is_none() {
@@ -810,7 +824,17 @@ impl Server {
                         .field("reason", "ttl, no quick method configured"),
                 );
             }
-        });
+        })
+        .is_none()
+        {
+            // An open session with no expiry timer would stay open forever.
+            // Drop the secrets and tell the caller; the process keeps running.
+            let mut st = lock_state(&self.state);
+            if st.generation == generation {
+                st.forget();
+            }
+            bail!("could not arm session expiry; secrets were not kept");
+        }
         Ok(())
     }
 
@@ -821,7 +845,7 @@ impl Server {
             return;
         }
         let srv = Arc::clone(self);
-        std::thread::spawn(move || {
+        if crate::runtime::spawn("sealed-wipe", move || {
             std::thread::sleep(Duration::from_secs(secs));
             let mut st = lock_state(&srv.state);
             if st.generation == generation && st.secrets.is_some() {
@@ -833,7 +857,13 @@ impl Server {
                         .field("reason", "sealed longer than sealedTimeout"),
                 );
             }
-        });
+        })
+        .is_none()
+        {
+            log(
+                "warning: could not arm the sealed-session wipe; it stays sealed until lock --forget or restart",
+            );
+        }
     }
 
     /// Verify the sops data key against the secrets file and load it.
@@ -1258,7 +1288,7 @@ impl Server {
         let mut denied = false;
         let mut kind = "failed";
         let outcome: std::result::Result<String, String> = 'wait: loop {
-            if start.elapsed() >= timeout {
+            if crate::runtime::since(start) >= timeout {
                 kind = "timeout";
                 break 'wait Err("approval timed out".into());
             }
@@ -1482,8 +1512,8 @@ impl Server {
         let mut child_stdin = child.stdin.take();
         if let Ok(mut rd) = reader {
             let done = Arc::clone(&done);
-            let kill = Arc::clone(&kill);
-            std::thread::spawn(move || loop {
+            let kill_in = Arc::clone(&kill);
+            if crate::runtime::spawn("exec-stdin", move || loop {
                 match proto::read_frame(&mut rd) {
                     Ok((proto::T_STDIN, b)) => {
                         if let Some(si) = child_stdin.as_mut() {
@@ -1496,31 +1526,41 @@ impl Server {
                     Ok(_) => {}
                     Err(_) => {
                         if !done.load(Ordering::SeqCst) {
-                            kill(pid);
+                            kill_in(pid);
                         }
                         return;
                     }
                 }
-            });
+            })
+            .is_none()
+            {
+                kill(pid);
+                bail!("could not forward stdin");
+            }
         }
 
         // Timeout watchdog.
         if p.timeout_seconds > 0 {
             let done = Arc::clone(&done);
             let timed_out = Arc::clone(&timed_out);
-            let kill = Arc::clone(&kill);
+            let kill_timer = Arc::clone(&kill);
             let limit = Duration::from_secs(p.timeout_seconds);
-            std::thread::spawn(move || {
+            if crate::runtime::spawn("exec-timeout", move || {
                 let start = Instant::now();
                 while !done.load(Ordering::SeqCst) {
-                    if start.elapsed() >= limit {
+                    if crate::runtime::since(start) >= limit {
                         timed_out.store(true, Ordering::SeqCst);
-                        kill(pid);
+                        kill_timer(pid);
                         return;
                     }
                     std::thread::sleep(Duration::from_millis(200));
                 }
-            });
+            })
+            .is_none()
+            {
+                kill(pid);
+                bail!("could not arm the command timeout");
+            }
         }
 
         let redact_vals: Vec<Zeroizing<Vec<u8>>> = if self.cfg.redact_output {
@@ -1529,22 +1569,28 @@ impl Server {
             Vec::new()
         };
         drop(values);
-        let pumps: Vec<_> = [
+        let mut pumps = Vec::new();
+        for (r, t) in [
             child.stdout.take().map(|r| (r, proto::T_STDOUT)),
             child.stderr.take().map(|r| (r, proto::T_STDERR)),
         ]
         .into_iter()
         .flatten()
-        .map(|(r, t)| {
+        {
             let writer = Arc::clone(&writer);
             let secrets = redact_vals.clone();
-            let kill = Arc::clone(&kill);
-            std::thread::spawn(move || pump(r, t, &writer, &secrets, pid, &*kill))
-        })
-        .collect();
+            let kill_out = Arc::clone(&kill);
+            let Some(handle) = crate::runtime::spawn("exec-out", move || {
+                pump(r, t, &writer, &secrets, pid, &*kill_out);
+            }) else {
+                kill(pid);
+                bail!("could not read command output");
+            };
+            pumps.push(handle);
+        }
         drop(redact_vals);
-        for h in pumps {
-            let _ = h.join();
+        for handle in pumps {
+            let _ = handle.join();
         }
         let status = (child.wait)();
         done.store(true, Ordering::SeqCst);
@@ -1560,7 +1606,8 @@ impl Server {
         if timed_out.load(Ordering::SeqCst) {
             info.error = "timeout".into();
         }
-        let duration_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+        let duration_ms =
+            u64::try_from(crate::runtime::since(started).as_millis()).unwrap_or(u64::MAX);
         self.audit(
             exec_ev(if info.code == 0 { "ok" } else { "failed" })
                 .field("exit_code", info.code)

@@ -504,8 +504,18 @@ fn daemon(args: &[String]) -> Result<()> {
         eprintln!("secret-broker: running as {u} ({uid}:{gid})");
     }
     sys::drop_all_caps()?;
-    if sys::effective_caps().unwrap_or(0) != 0 {
-        return Err(Error::msg("capabilities still present after dropping them"));
+    match sys::effective_caps() {
+        Some(0) => {}
+        Some(_) => {
+            return Err(Error::msg(
+                "capabilities still present after dropping them",
+            ));
+        }
+        None => {
+            return Err(Error::msg(
+                "could not read capabilities after dropping them",
+            ));
+        }
     }
     if let Err(e) = sys::set_non_dumpable() {
         eprintln!("warning: {e}");
@@ -514,6 +524,12 @@ fn daemon(args: &[String]) -> Result<()> {
         eprintln!("warning: {e}");
     }
     let secrets_file = cfg.secrets_file.clone();
+    // The secrets file is an assumption of the running broker. A failure
+    // here stops us before we serve; unlock checks it again in case it
+    // changes afterwards.
+    config::check_trusted(std::path::Path::new(&secrets_file))
+        .map_err(|e| e.context("secrets file"))?;
+    warn_optional(&cfg);
     let srv = server::Server::new(cfg, procs, execs)?;
     let (listener, agent) = server::listeners(sock.as_deref(), agent_sock.as_deref())?;
     install_signal_handler(std::sync::Arc::clone(&srv))?;
@@ -535,9 +551,47 @@ fn daemon(args: &[String]) -> Result<()> {
     );
     if let Some(agent) = agent {
         let srv = std::sync::Arc::clone(&srv);
-        std::thread::spawn(move || srv.serve(agent, true));
+        // Required before we serve: otherwise sandboxes would have no
+        // restricted socket while the main one is already up.
+        secret_broker::runtime::spawn_required("agent-sock", move || {
+            if let Err(e) = srv.serve(agent, true) {
+                eprintln!("secret-broker: restricted socket stopped: {e}");
+            }
+        })?;
     }
     srv.serve(listener, false)
+}
+
+/// Optional pieces. Missing ones are logged; the broker still serves.
+fn warn_optional(cfg: &secret_broker::config::Config) {
+    if !cfg.approval.fido2.credentials.is_empty() {
+        for tool in ["fido2-token", "fido2-assert"] {
+            let path = std::path::Path::new(&cfg.approval.fido2.tools_dir).join(tool);
+            if !path.is_file() {
+                eprintln!(
+                    "warning: {} is missing; security-key approval will fail until it is installed",
+                    path.display()
+                );
+            }
+        }
+    }
+    if !cfg.approval.prompter_exe.is_empty() {
+        let path = std::path::Path::new(&cfg.approval.prompter_exe);
+        if !path.is_file() {
+            eprintln!(
+                "warning: approval dialog {} is missing; unlock from a terminal still works",
+                path.display()
+            );
+        }
+    }
+    for (name, profile) in &cfg.profiles {
+        if !std::path::Path::new(&profile.command).is_file() {
+            eprintln!(
+                "warning: profile {name}: {} is missing; that profile will fail until it is installed",
+                profile.command
+            );
+        }
+    }
 }
 
 /// SIGTERM/SIGINT/SIGHUP: wipe secrets, then exit (via a self-pipe thread, so
@@ -563,16 +617,23 @@ fn install_signal_handler(srv: std::sync::Arc<server::Server>) -> Result<()> {
         (r.into_raw_fd(), w.into_raw_fd())
     };
     PIPE_W.store(w, Ordering::Relaxed);
-    for sig in [libc::SIGTERM, libc::SIGINT, libc::SIGHUP] {
+    for (sig, name) in [
+        (libc::SIGTERM, "SIGTERM"),
+        (libc::SIGINT, "SIGINT"),
+        (libc::SIGHUP, "SIGHUP"),
+    ] {
         // SAFETY: on_signal only performs an async-signal-safe write(2).
-        unsafe {
+        let prev = unsafe {
             libc::signal(
                 sig,
                 on_signal as extern "C" fn(libc::c_int) as libc::sighandler_t,
-            );
+            )
+        };
+        if prev == libc::SIG_ERR {
+            return Err(Error::msg(format!("could not install the {name} handler")));
         }
     }
-    std::thread::spawn(move || {
+    secret_broker::runtime::spawn_required("shutdown", move || {
         let mut b = [0u8; 1];
         // SAFETY: r is the read end of our pipe; b is a valid buffer.
         unsafe {
@@ -580,8 +641,8 @@ fn install_signal_handler(srv: std::sync::Arc<server::Server>) -> Result<()> {
         }
         srv.wipe("signal");
         // SAFETY: _exit terminates immediately; secrets were wiped above.
-        unsafe { libc::_exit(0) }
-    });
+        unsafe { libc::_exit(0) } // shutdown-halt: requested stop after secrets are wiped
+    })?;
     Ok(())
 }
 

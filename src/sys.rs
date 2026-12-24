@@ -884,6 +884,21 @@ pub fn umask(mask: u32) -> u32 {
     u32::from(unsafe { libc::umask(m) })
 }
 
+/// SIGKILL `pid` and its group, then reap `pid`. Used when a helper thread
+/// could not be started and the child must not be left running.
+pub fn kill_and_reap(pid: u32) {
+    kill_group(pid);
+    let Ok(raw) = i32::try_from(pid) else {
+        return;
+    };
+    if raw > 0 {
+        // SAFETY: waitpid reaps our own child; a stale pid just fails.
+        unsafe {
+            libc::waitpid(raw, std::ptr::null_mut(), 0);
+        }
+    }
+}
+
 /// SIGKILL a whole process group (best effort).
 pub fn kill_group(pgid: u32) {
     if let Ok(p) = i32::try_from(pgid) {

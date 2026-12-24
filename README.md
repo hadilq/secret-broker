@@ -685,14 +685,23 @@ VM test.
 No async runtime, CLI parser or error crate: a thread per connection, a
 hand-written argument parser and one `Error` enum (`src/error.rs`).
 
-**No panics at runtime.** `Cargo.toml` denies, for all non-test code,
-`clippy::{unwrap_used, expect_used, panic, panic_in_result_fn,
-unwrap_in_result, get_unwrap, indexing_slicing, string_slice,
-arithmetic_side_effects, unreachable, todo, unimplemented, exit,
-undocumented_unsafe_blocks}`. Every fallible operation returns `Result`.
-Test modules opt back in with `#[allow(...)]`. `checks.clippy` runs
-`cargo clippy --all-targets -- -D warnings`, so a violation fails
-`nix flake check`.
+**No halt after initiation.** At startup the process checks the
+assumptions it needs: config, the secrets file, the state directory,
+privileges, sockets, and the threads it cannot serve without. If one of
+those fails, it prints the error and exits. After that, a problem is
+logged and the process keeps running (the request fails, a timer is
+skipped, an optional tool is missing). `Cargo.toml` denies, for all
+non-test code, `clippy::{unwrap_used, expect_used, panic,
+panic_in_result_fn, unwrap_in_result, get_unwrap, indexing_slicing,
+string_slice, arithmetic_side_effects, unreachable, todo, unimplemented,
+exit, undocumented_unsafe_blocks}`. Every fallible operation returns
+`Result`. Test modules opt back in with `#[allow(...)]`. `std::thread::spawn`
+and `Instant::elapsed` panic, and the release profile aborts on panic, so
+implementation code uses `runtime::spawn` and `runtime::since` instead.
+`checks.clippy` runs `cargo clippy --all-targets -- -D warnings`.
+`checks.no-halt` scans non-test sources for those halt calls. The one
+later stop is the signal path: it wipes secrets and `_exit`s, on a line
+marked `shutdown-halt`.
 
 The release profile sets `panic = "abort"`: if a panic still happened (in a
 dependency, or an allocation failure), the process dies at once instead of
@@ -742,10 +751,11 @@ user's argv/cwd only to root, so expect "partly unreadable" notes there.
 ## Development
 
 CI (`.github/workflows/ci.yml`) runs the same checks on GitHub Actions on
-every push and pull request: one job evaluates the flake and builds clippy,
-the package (unit + integration tests) and the dialog; another runs the NixOS
+every push and pull request: one job rejects panic and exit sites outside
+tests (`checks.no-halt`); one evaluates the flake and builds clippy, the
+package (unit + integration tests) and the dialog; another runs the NixOS
 VM test with KVM and uploads the dialog screenshots as the `vm-screenshots`
-artifact. A third job runs on a macOS (Apple silicon) runner: clippy and
+artifact. A fourth job runs on a macOS (Apple silicon) runner: clippy and
 the tests for `aarch64-darwin`, the daemon tests on the real filesystem (they
 fail the job if they skip), and checks that the Linux-only parts refuse
 cleanly. Actions are pinned to commit SHAs; no secrets or tokened caches.

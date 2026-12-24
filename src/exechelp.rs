@@ -288,13 +288,13 @@ fn spawn_one(
         .map_err(|e| Error::msg(format!("exec-helper spawn: {e}")))?;
     let pid = child.id();
     live.lock().unwrap_or_else(|p| p.into_inner()).insert(pid);
-    let live = Arc::clone(live);
+    let watched = Arc::clone(live);
     let mut status_w_file = std::fs::File::from(status_w);
-    std::thread::spawn(move || {
+    if crate::runtime::spawn("helper-wait", move || {
         // WNOWAIT first: pid stays a zombie, so a kill cannot hit a reused
         // pid. Then drop it from `live` (kills are refused), then reap.
         let _ = sys::waitid_exited_nowait(pid);
-        live.lock().unwrap_or_else(|p| p.into_inner()).remove(&pid);
+        watched.lock().unwrap_or_else(|p| p.into_inner()).remove(&pid);
         let code = match child.wait() {
             Ok(s) => match (s.code(), s.signal()) {
                 (Some(c), _) => c,
@@ -307,7 +307,13 @@ fn spawn_one(
             let _ = status_w_file.write_all(&buf);
             let _ = status_w_file.write_all(b"\n");
         }
-    });
+    })
+    .is_none()
+    {
+        live.lock().unwrap_or_else(|p| p.into_inner()).remove(&pid);
+        sys::kill_and_reap(pid);
+        bail!("could not watch the command; it was stopped");
+    }
     Ok(pid)
 }
 
