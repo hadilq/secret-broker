@@ -135,6 +135,19 @@ pub trait Probe {
     /// Follows symlinks; `None` if the path (or its target) doesn't exist.
     fn resolve(&self, p: &Path) -> Option<PathBuf>;
     fn kind(&self, p: &Path) -> Kind;
+    /// The target of `p` if `p` itself is a symlink (`None` otherwise).
+    fn read_link(&self, p: &Path) -> Option<PathBuf> {
+        let _ = p;
+        None
+    }
+    /// `p` exists and is a regular file (symlinks followed).
+    fn is_file(&self, p: &Path) -> bool {
+        self.kind(p) == Kind::Other
+    }
+    /// `p` exists and is a directory (symlinks followed).
+    fn is_dir(&self, p: &Path) -> bool {
+        self.kind(p) == Kind::Dir
+    }
 }
 
 pub struct RealFs;
@@ -149,6 +162,15 @@ impl Probe for RealFs {
             Ok(_) => Kind::Other,
             Err(_) => Kind::Missing,
         }
+    }
+    fn read_link(&self, p: &Path) -> Option<PathBuf> {
+        std::fs::read_link(p).ok()
+    }
+    fn is_file(&self, p: &Path) -> bool {
+        std::fs::metadata(p).is_ok_and(|m| m.is_file())
+    }
+    fn is_dir(&self, p: &Path) -> bool {
+        std::fs::metadata(p).is_ok_and(|m| m.is_dir())
     }
 }
 
@@ -446,6 +468,9 @@ pub fn plan(cfg: &Config, name: &str, ctx: &Ctx, fs: &dyn Probe) -> Result<Plan>
         }
     }
 
+    // /etc/resolv.conf when it points into /run (after every tmpfs on /run).
+    a.extend(resolv_conf_args(cfg, prof, home, fs)?);
+
     // Masks last, so they win over the binds above.
     let unmask: Vec<PathBuf> = prof
         .unmask
@@ -479,6 +504,212 @@ pub fn plan(cfg: &Config, name: &str, ctx: &Ctx, fs: &dyn Probe) -> Result<Plan>
     let extra = std::mem::take(&mut p.env);
     p.env = build_env(cfg, prof, name, ctx, extra)?;
     Ok(p)
+}
+
+
+/// Where the resolver configuration lives.
+const RESOLV_CONF: &str = "/etc/resolv.conf";
+
+fn under_run(p: &Path) -> bool {
+    p.starts_with("/run") || p.starts_with("/var/run")
+}
+
+/// Lexically normalises an absolute path (`.` and `..`).
+fn normalize(p: &Path) -> PathBuf {
+    let mut out = PathBuf::from("/");
+    for c in p.components() {
+        match c {
+            Component::ParentDir => {
+                out.pop();
+            }
+            Component::Normal(s) => out.push(s),
+            _ => {}
+        }
+    }
+    out
+}
+
+/// One bwrap operation for the resolver setup.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum ResolvOp {
+    Dir(PathBuf),
+    Symlink(PathBuf, PathBuf),
+    Bind(PathBuf),
+}
+
+/// A symlink met while walking a path: its path, its target, and whether
+/// the walk continues below the link.
+struct WalkedLink {
+    path: PathBuf,
+    target: PathBuf,
+    descends: bool,
+}
+
+/// The path a walk ended on, and every symlink met along the way.
+struct Walk {
+    path: PathBuf,
+    links: Vec<WalkedLink>,
+}
+
+/// Follows `start` the way the kernel does and records every symlink met on
+/// the way, with whether the walk later descends into that symlink's target
+/// (the link named a directory) or the link is the last component.
+fn walk_links(fs: &dyn Probe, start: &Path) -> Option<Walk> {
+    let mut pending: Vec<std::ffi::OsString> = start
+        .components()
+        .filter_map(|c| match c {
+            Component::Normal(s) => Some(s.to_os_string()),
+            _ => None,
+        })
+        .rev()
+        .collect();
+    let mut cur = PathBuf::from("/");
+    let mut links: Vec<WalkedLink> = Vec::new();
+    let mut hops = 0u32;
+    while let Some(c) = pending.pop() {
+        if c == "." {
+            continue;
+        }
+        if c == ".." {
+            cur.pop();
+            continue;
+        }
+        let next = cur.join(&c);
+        if let Some(target) = fs.read_link(&next) {
+            hops = hops.saturating_add(1);
+            if hops > 40 {
+                return None;
+            }
+            let descends = !pending.is_empty() || fs.is_dir(&next);
+            links.push(WalkedLink {
+                path: next,
+                target: target.clone(),
+                descends,
+            });
+            if target.is_absolute() {
+                cur = PathBuf::from("/");
+            }
+            let mut t: Vec<std::ffi::OsString> = target
+                .components()
+                .filter_map(|c| match c {
+                    Component::Normal(s) => Some(s.to_os_string()),
+                    Component::ParentDir => Some("..".into()),
+                    _ => None,
+                })
+                .collect();
+            t.reverse();
+            pending.extend(t);
+        } else {
+            cur = next;
+        }
+    }
+    Some(Walk { path: cur, links })
+}
+
+/// `/etc/resolv.conf` on NixOS (systemd-resolved, NetworkManager, resolvconf)
+/// is often a symlink into `/run`, which `--tmpfs /run` empties, so name
+/// lookups fail inside the sandbox. Re-expose only what opening the file
+/// needs: the resolved regular file, read-only, at its resolved path, plus
+/// any intermediate symlink under /run (recreated with the same target).
+/// Nothing else under /run is exposed. Skipped when the file is missing,
+/// is not a regular file, or the resolved path is masked or inside a
+/// secret-broker directory. Returns bwrap arguments.
+fn resolv_conf_args(
+    cfg: &Config,
+    prof: &Profile,
+    home: &Path,
+    fs: &dyn Probe,
+) -> Result<Vec<String>> {
+    let start = Path::new(RESOLV_CONF);
+    let Some(resolved) = fs.resolve(start) else {
+        return Ok(Vec::new());
+    };
+    if !under_run(&resolved) || !fs.is_file(&resolved) {
+        return Ok(Vec::new());
+    }
+    let broker = |p: &Path| {
+        BROKER_DIR
+            .iter()
+            .any(|d| p == Path::new(d) || p.starts_with(d))
+    };
+    if broker(&resolved) {
+        return Ok(Vec::new());
+    }
+    let unmask: Vec<PathBuf> = prof
+        .unmask
+        .iter()
+        .map(|u| expand(home, u))
+        .collect::<Result<_>>()?;
+    let mut masked: Vec<PathBuf> = Vec::new();
+    for m in cfg.mask.iter().chain(&prof.extra_mask) {
+        let path = expand(home, m)?;
+        if unmask.contains(&path) {
+            continue;
+        }
+        masked.push(path.clone());
+        if let Some(r) = fs.resolve(&path) {
+            masked.push(r);
+        }
+    }
+    let is_masked = |p: &Path| masked.iter().any(|m| p == m || p.starts_with(m));
+    if is_masked(&resolved) {
+        return Ok(Vec::new());
+    }
+    let Some(walk) = walk_links(fs, start) else {
+        return Ok(Vec::new());
+    };
+    if walk.path != resolved {
+        // Something changed under us or an unusual layout; don't guess.
+        return Ok(Vec::new());
+    }
+
+    let mut ops: Vec<ResolvOp> = vec![ResolvOp::Bind(resolved.clone())];
+    for link in walk.links {
+        if !under_run(&link.path) {
+            continue;
+        }
+        if broker(&link.path) || is_masked(&link.path) {
+            return Ok(Vec::new());
+        }
+        if link.descends {
+            // A directory symlink: recreate the target directory (empty)
+            // and point the link at it, keeping the original target text.
+            let abs = if link.target.is_absolute() {
+                link.target.clone()
+            } else {
+                link.path
+                    .parent()
+                    .unwrap_or(Path::new("/"))
+                    .join(&link.target)
+            };
+            let dir = normalize(&abs);
+            if !under_run(&dir) || broker(&dir) || is_masked(&dir) {
+                // Target outside /run is still visible through `/`; only
+                // the link itself has to come back.
+                if broker(&dir) || is_masked(&dir) {
+                    return Ok(Vec::new());
+                }
+            } else {
+                ops.push(ResolvOp::Dir(dir));
+            }
+        }
+        ops.push(ResolvOp::Symlink(link.target, link.path));
+    }
+
+    // Directories and the file first, then the symlinks that lead to them.
+    let mut a = Vec::new();
+    for op in &ops {
+        if let ResolvOp::Dir(d) = op {
+            a.extend(["--dir".into(), s(d)]);
+        }
+    }
+    a.extend(["--ro-bind".into(), s(&resolved), s(&resolved)]);
+    for op in &ops {
+        if let ResolvOp::Symlink(target, link) = op {
+            a.extend(["--symlink".into(), s(target), s(link)]);
+        }
+    }
+    Ok(a)
 }
 
 /// The sandbox's environment: the caller's minus `ALWAYS_UNSET`, `env_unset`
@@ -543,28 +774,60 @@ mod tests {
     use super::*;
     use std::collections::HashMap;
 
-    struct Fake(HashMap<PathBuf, (Kind, PathBuf)>);
+    struct Fake {
+        entries: HashMap<PathBuf, (Kind, PathBuf)>,
+        /// Immediate symlink targets (for `read_link`).
+        symlinks: HashMap<PathBuf, PathBuf>,
+        /// Existing paths that are not regular files (sockets).
+        non_files: Vec<PathBuf>,
+    }
     impl Fake {
         fn new(entries: &[(&str, Kind)]) -> Self {
-            Fake(
-                entries
+            Fake {
+                entries: entries
                     .iter()
                     .map(|(p, k)| (PathBuf::from(p), (*k, PathBuf::from(p))))
                     .collect(),
-            )
+                symlinks: HashMap::new(),
+                non_files: Vec::new(),
+            }
         }
         fn link(mut self, from: &str, to: &str, k: Kind) -> Self {
-            self.0.insert(PathBuf::from(from), (k, PathBuf::from(to)));
-            self.0.insert(PathBuf::from(to), (k, PathBuf::from(to)));
+            self.entries
+                .insert(PathBuf::from(from), (k, PathBuf::from(to)));
+            self.entries
+                .insert(PathBuf::from(to), (k, PathBuf::from(to)));
+            self
+        }
+        /// `from` is a symlink whose immediate target is `to` and whose
+        /// final target is `final_`.
+        fn symlink(mut self, from: &str, to: &str, final_: &str, k: Kind) -> Self {
+            self.symlinks
+                .insert(PathBuf::from(from), PathBuf::from(to));
+            self.entries
+                .insert(PathBuf::from(from), (k, PathBuf::from(final_)));
+            self.entries
+                .entry(PathBuf::from(final_))
+                .or_insert((k, PathBuf::from(final_)));
+            self
+        }
+        fn socket(mut self, p: &str) -> Self {
+            self.non_files.push(PathBuf::from(p));
             self
         }
     }
     impl Probe for Fake {
         fn resolve(&self, p: &Path) -> Option<PathBuf> {
-            self.0.get(p).map(|(_, t)| t.clone())
+            self.entries.get(p).map(|(_, t)| t.clone())
         }
         fn kind(&self, p: &Path) -> Kind {
-            self.0.get(p).map(|(k, _)| *k).unwrap_or(Kind::Missing)
+            self.entries.get(p).map(|(k, _)| *k).unwrap_or(Kind::Missing)
+        }
+        fn read_link(&self, p: &Path) -> Option<PathBuf> {
+            self.symlinks.get(p).cloned()
+        }
+        fn is_file(&self, p: &Path) -> bool {
+            self.kind(p) == Kind::Other && !self.non_files.iter().any(|n| n == p)
         }
     }
 
@@ -971,5 +1234,147 @@ mod tests {
         );
         let e = plan(&c, "default", &ctx(), &fs()).unwrap_err().to_string();
         assert!(e.contains("full broker socket"), "{e}");
+    }
+
+    fn resolv_ops(p: &Plan) -> Vec<Vec<String>> {
+        let a = &p.args;
+        let mut out = Vec::new();
+        let mut i = 0usize;
+        while i < a.len() {
+            let n = match a[i].as_str() {
+                "--symlink" => 3,
+                "--ro-bind"
+                    if a.get(i.saturating_add(2)).is_some_and(|s| {
+                        s.starts_with("/run") || s.starts_with("/var/run")
+                    }) =>
+                {
+                    3
+                }
+                "--dir" if a.get(i.saturating_add(1)).is_some_and(|s| s.starts_with("/run")) => 2,
+                _ => 1,
+            };
+            if n == 1 {
+                i = i.saturating_add(1);
+            } else {
+                let end = i.saturating_add(n);
+                out.push(a[i..end].to_vec());
+                i = end;
+            }
+        }
+        out
+    }
+
+    fn v(xs: &[&str]) -> Vec<String> {
+        xs.iter().map(|s| s.to_string()).collect()
+    }
+
+    #[test]
+    fn resolv_conf_symlink_into_run_is_rebound() {
+        let host = fs().symlink(
+            "/etc/resolv.conf",
+            "../run/systemd/resolve/stub-resolv.conf",
+            "/run/systemd/resolve/stub-resolv.conf",
+            Kind::Other,
+        );
+        let p = plan(&cfg(), "default", &ctx(), &host).unwrap();
+        // The link itself is in /etc, which stays visible: only the file.
+        assert_eq!(
+            resolv_ops(&p),
+            vec![v(&[
+                "--ro-bind",
+                "/run/systemd/resolve/stub-resolv.conf",
+                "/run/systemd/resolve/stub-resolv.conf"
+            ])]
+        );
+        assert!(pos(&p.args, &["--tmpfs", "/run"]) < pos(&p.args, &["--ro-bind", "/run/systemd/resolve/stub-resolv.conf"]));
+        // Nothing else from /run.
+        assert!(!p.args.iter().any(|x| x == "/run/systemd/resolve"));
+    }
+
+    #[test]
+    fn resolv_conf_symlink_chain_under_run_is_recreated() {
+        let host = fs()
+            .symlink("/etc/resolv.conf", "../run/a", "/run/b", Kind::Other)
+            .symlink("/run/a", "b", "/run/b", Kind::Other);
+        let p = plan(&cfg(), "default", &ctx(), &host).unwrap();
+        assert_eq!(
+            resolv_ops(&p),
+            vec![
+                v(&["--ro-bind", "/run/b", "/run/b"]),
+                v(&["--symlink", "b", "/run/a"]),
+            ]
+        );
+    }
+
+    #[test]
+    fn resolv_conf_directory_symlink_under_run_is_recreated() {
+        let host = fs()
+            .symlink(
+                "/etc/resolv.conf",
+                "../run/d/resolv.conf",
+                "/run/real/resolv.conf",
+                Kind::Other,
+            )
+            .symlink("/run/d", "real", "/run/real", Kind::Dir);
+        let p = plan(&cfg(), "default", &ctx(), &host).unwrap();
+        assert_eq!(
+            resolv_ops(&p),
+            vec![
+                v(&["--dir", "/run/real"]),
+                v(&["--ro-bind", "/run/real/resolv.conf", "/run/real/resolv.conf"]),
+                v(&["--symlink", "real", "/run/d"]),
+            ]
+        );
+    }
+
+    #[test]
+    fn resolv_conf_regular_file_or_missing_adds_nothing() {
+        let regular = fs().link("/etc/resolv.conf", "/etc/resolv.conf", Kind::Other);
+        let p = plan(&cfg(), "default", &ctx(), &regular).unwrap();
+        assert!(resolv_ops(&p).is_empty(), "{:?}", resolv_ops(&p));
+        // Missing: fs() has no /etc/resolv.conf at all.
+        let p = plan(&cfg(), "default", &ctx(), &fs()).unwrap();
+        assert!(resolv_ops(&p).is_empty());
+        // Symlink to a file outside /run stays as it is.
+        let etc = fs().symlink(
+            "/etc/resolv.conf",
+            "resolvconf/run/resolv.conf",
+            "/etc/resolvconf/run/resolv.conf",
+            Kind::Other,
+        );
+        let p = plan(&cfg(), "default", &ctx(), &etc).unwrap();
+        assert!(resolv_ops(&p).is_empty());
+    }
+
+    #[test]
+    fn resolv_conf_pointing_at_socket_or_hidden_path_is_skipped() {
+        // Not a regular file (e.g. a socket).
+        let sock = fs()
+            .symlink("/etc/resolv.conf", "../run/nscd/socket", "/run/nscd/socket", Kind::Other)
+            .socket("/run/nscd/socket");
+        let p = plan(&cfg(), "default", &ctx(), &sock).unwrap();
+        assert!(resolv_ops(&p).is_empty(), "{:?}", resolv_ops(&p));
+
+        // Inside a secret-broker directory.
+        let broker = fs().symlink(
+            "/etc/resolv.conf",
+            "../run/secret-broker/x",
+            "/run/secret-broker/x",
+            Kind::Other,
+        );
+        let p = plan(&cfg(), "default", &ctx(), &broker).unwrap();
+        assert!(resolv_ops(&p).is_empty(), "{:?}", resolv_ops(&p));
+
+        // Masked path.
+        let mut c = cfg();
+        c.mask.push("/run/hidden".into());
+        let masked = fs().symlink(
+            "/etc/resolv.conf",
+            "../run/hidden/resolv.conf",
+            "/run/hidden/resolv.conf",
+            Kind::Other,
+        );
+        let p = plan(&c, "default", &ctx(), &masked).unwrap();
+        assert!(resolv_ops(&p).is_empty(), "{:?}", resolv_ops(&p));
     }
 }
