@@ -226,6 +226,57 @@ static void probe_devnull(void) {
     ok("devnull");
 }
 
+/* posix_openpt is open("/dev/ptmx"). One slave means this is a private
+ * devpts: the host's other terminals are not in this directory. */
+static void probe_ptmx(void) {
+    DIR *d;
+    struct dirent *ent;
+    int slaves = 0;
+    int saw_ptmx = 0;
+    char dest[64];
+    char detail[64];
+    ssize_t n = readlink("/dev/ptmx", dest, sizeof dest - 1);
+    int fd;
+    if (n < 0 || (size_t)n >= sizeof dest) {
+        leak("ptmx", "link");
+        return;
+    }
+    dest[n] = '\0';
+    if (strcmp(dest, "pts/ptmx") != 0) {
+        leak("ptmx", dest);
+        return;
+    }
+    fd = open("/dev/ptmx", O_RDWR | O_NOCTTY | O_CLOEXEC);
+    if (fd < 0) {
+        leak("ptmx", "unusable");
+        return;
+    }
+    d = opendir("/dev/pts");
+    if (d == NULL) {
+        leak("ptmx", "no pts");
+        close(fd);
+        return;
+    }
+    while ((ent = readdir(d)) != NULL) {
+        if (strcmp(ent->d_name, ".") == 0 || strcmp(ent->d_name, "..") == 0) {
+            continue;
+        }
+        if (strcmp(ent->d_name, "ptmx") == 0) {
+            saw_ptmx = 1;
+            continue;
+        }
+        slaves++;
+    }
+    closedir(d);
+    close(fd);
+    if (!saw_ptmx || slaves != 1) {
+        snprintf(detail, sizeof detail, "slaves=%d", slaves);
+        leak("ptmx", detail);
+        return;
+    }
+    ok("ptmx");
+}
+
 static void probe_exec(const char *name, const char *path, int expect_fail) {
     pid_t pid;
     int status = 0;
@@ -707,6 +758,7 @@ static int probe(void) {
     probe_fds();
     probe_caps();
     probe_devnull();
+    probe_ptmx();
     probe_exec("host-exec", getenv("MOCK_HOST_BIN"), 1);
     if (shell != NULL && allowed != NULL && strcmp(shell, allowed) == 0) {
         hidden("shell-env");

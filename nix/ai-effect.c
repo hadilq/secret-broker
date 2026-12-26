@@ -27,11 +27,13 @@
  * mount, and pid namespace, pivots onto a fresh root, and execs PROGRAM.
  * The host root is unmounted. Only --project (or --mount placed at
  * --project), explicit --bind / --ro-bind paths, /dev/null, /dev/zero,
- * /dev/urandom, /dev/tty, and a new /proc are visible. --root DIR replaces
- * that view with DIR as `/` (a container filesystem, not the host), then
- * covers /dev and /proc with the jail's own mounts. The program file itself
- * is bound when nothing else covers it, so a sibling of that file stays
- * hidden. Capabilities are dropped before exec. This is not Landlock.
+ * /dev/urandom, /dev/tty, a private /dev/pts with /dev/ptmx, and a new
+ * /proc are visible. That devpts is a new instance, not the host's
+ * terminals. --root DIR replaces that view with DIR as `/` (a container
+ * filesystem, not the host), then covers /dev and /proc with the jail's
+ * own mounts. The program file itself is bound when nothing else covers
+ * it, so a sibling of that file stays hidden. Capabilities are dropped
+ * before exec. This is not Landlock.
  *
  *   ai-effect launch --project DIR [--root DIR] [--mount SRC]
  *       [--bind SRC DST]... [--ro-bind SRC DST]... -- PROGRAM ARG...
@@ -1033,6 +1035,33 @@ static int bind_dev_node(const char *root, const char *name, const char *src) {
     return 0;
 }
 
+/* Nix calls posix_openpt, which opens /dev/ptmx, before every builder,
+ * including `nix develop -c`. This is a new devpts instance. The host's
+ * /dev/pts is not mounted here. gid 5 is not mapped in this user
+ * namespace, so the options omit it. Some kernels create the node mode 0. */
+static int mount_devpts(const char *root) {
+    char pts[8192];
+    char node[8192];
+    char linkpath[8192];
+    if (join_root(pts, sizeof pts, root, "/dev/pts") < 0 || ensure_dir(pts) < 0) {
+        perror("ai-effect: /dev/pts");
+        return -1;
+    }
+    if (mount("devpts", pts, "devpts", MS_NOSUID | MS_NOEXEC, "newinstance,ptmxmode=0666,mode=0620") < 0) {
+        perror("ai-effect: devpts");
+        return -1;
+    }
+    if (join_root(node, sizeof node, root, "/dev/pts/ptmx") < 0 || chmod(node, 0666) < 0) {
+        perror("ai-effect: ptmx mode");
+        return -1;
+    }
+    if (join_root(linkpath, sizeof linkpath, root, "/dev/ptmx") < 0 || symlink("pts/ptmx", linkpath) < 0) {
+        perror("ai-effect: ptmx");
+        return -1;
+    }
+    return 0;
+}
+
 static int drop_caps(void) {
     struct __user_cap_header_struct hdr;
     struct __user_cap_data_struct data[2];
@@ -1119,6 +1148,9 @@ static int build_root(const char *root, const char *project) {
     }
     if (bind_dev_node(root, "null", "/dev/null") < 0 || bind_dev_node(root, "zero", "/dev/zero") < 0 || bind_dev_node(root, "urandom", "/dev/urandom") < 0 || bind_dev_node(root, "tty", "/dev/tty") < 0) {
         perror("ai-effect: device node");
+        return -1;
+    }
+    if (mount_devpts(root) < 0) {
         return -1;
     }
     /* New mountpoints must not be created in the place. /nix/store and /run

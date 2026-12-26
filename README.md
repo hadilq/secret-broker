@@ -605,7 +605,7 @@ not run the zsh package.
 `ai-effect launch` is the harness jail. It pivots into a new user, mount, and
 pid namespace. The host root is not mounted. The harness can open the project
 directory, the file it is executing, paths given with `--bind` or `--ro-bind`,
-`/dev/null`, and a fresh `/proc`. `--root DIR` makes `DIR` the filesystem, so
+`/dev/null`, `/dev/ptmx` on a private devpts, and a fresh `/proc`. `--root DIR` makes `DIR` the filesystem, so
 a mounted container root is what file tools see. The place's `/nix/store` and
 `/run` are covered with an overlay: the place's files stay visible, and host
 store paths and the socket are mountpoints on a private tmpfs. They are not

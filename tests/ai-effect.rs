@@ -1388,6 +1388,7 @@ fn mock_grok_cannot_see_outside_the_place() {
         "OK bound",
         "OK caps",
         "OK devnull",
+        "OK ptmx",
         "OK shell",
         "HIDDEN outside",
         "HIDDEN dotdot",
