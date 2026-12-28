@@ -244,6 +244,7 @@ in
         ".config/Signal" ".local/share/TelegramDesktop" ".config/discord" ".config/Slack" ".config/Element"
         # other AI agents' logins (each agent's own profile unmasks its own)
         ".config/Grok Bot" ".grokbot" ".grok" ".claude" ".claude.json" ".codex" ".gemini" ".hermes" ".pi"
+        ".opencode" ".config/opencode" ".local/share/opencode" ".local/state/opencode" ".cache/opencode"
         # shell histories (pasted tokens), X auth
         ".zsh_history" ".config/zsh/.zsh_history" ".bash_history" ".python_history"
         ".node_repl_history" ".psql_history" ".mysql_history" ".Xauthority" ".ICEauthority"
@@ -271,7 +272,7 @@ in
         "Library/Application Support/Proton Pass" "Library/Application Support/1Password"
         "Library/Group Containers/2BUA8C4S2C.com.1password"
         "Library/Application Support/Claude" "Library/Application Support/Cursor"
-        "Library/Application Support/Grok Bot" ".cursor"
+        "Library/Application Support/Grok Bot" "Library/Application Support/opencode" ".cursor"
         ".docker/run"
       ];
       defaultText = literalExpression "credential, browser, messenger and AI-agent login paths (see nix/ai-run-hm.nix)";
@@ -331,7 +332,7 @@ in
     profiles = mkOption {
       type = types.attrsOf profileType;
       default = { };
-      description = "Sandbox profiles; `default`, `grok-build`, `grok-bot` and `grok-bot-tools` are predefined.";
+      description = "Sandbox profiles; `default`, `grok-build`, `grok-bot`, `grok-bot-tools` and `opencode` are predefined.";
     };
   };
 
@@ -377,6 +378,28 @@ in
         pathPrefix = lib.mkIf (!isDarwin) [ "${xdgOpenShim}/bin" ];
       };
       grok-bot-tools.description = lib.mkDefault "commands Grok Bot runs: like default, nested inside grok-bot";
+      opencode = {
+        description = lib.mkDefault "Opencode (terminal agent): its own config, data, state, and cache";
+        # XDG dirs, not only ~/.opencode. The log and sqlite db live in
+        # ~/.local/share/opencode; leaving that read-only is EROFS on startup.
+        # ~/.cache is already writable, but the cache entry is masked above
+        # so other agents cannot see it. ~/.cache/opencode is listed here so
+        # this profile unmasks it and creates it.
+        unmask = [
+          ".opencode"
+          ".config/opencode"
+          ".local/share/opencode"
+          ".local/state/opencode"
+          ".cache/opencode"
+        ] ++ lib.optionals isDarwin [ "Library/Application Support/opencode" ];
+        writable = [
+          ".opencode"
+          ".config/opencode"
+          ".local/share/opencode"
+          ".local/state/opencode"
+          ".cache/opencode"
+        ] ++ lib.optionals isDarwin [ "Library/Application Support/opencode" ];
+      };
     };
 
     home.packages = [ aiRun ] ++ map mkWrapped cfg.wrap;

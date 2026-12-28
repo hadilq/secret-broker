@@ -500,7 +500,9 @@ you to every host your key opens (`sshAgent = true` per profile if you want it).
 On this machine `SSH_AUTH_SOCK` is gpg-agent's, which is also hidden.
 
 Profiles (Home Manager, `programs.ai-run.profiles.<name>`): `default`;
-`grok-build` (sees and writes `~/.grok`, `$GROK_HOME`); `grok-bot` (GUI:
+`grok-build` (sees and writes `~/.grok`, `$GROK_HOME`); `opencode` (sees and
+writes `~/.opencode`, `~/.config/opencode`, `~/.local/share/opencode`,
+`~/.local/state/opencode`, `~/.cache/opencode`); `grok-bot` (GUI:
 Wayland, PipeWire, `/dev/dri`; D-Bus through `xdg-dbus-proxy` with only
 notifications, the tray and the OpenURI/FileChooser/Settings portal calls,
 **not** `org.freedesktop.secrets`; its own `~/.config/Grok Bot` and
