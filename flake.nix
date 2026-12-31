@@ -74,6 +74,14 @@
         import ./nix/ai-effect-remote.nix { inherit lib pkgs; } (
           builtins.removeAttrs args [ "runtime" ] // { runtime = "docker"; }
         );
+      # `<name>-grok` and `<name>-opencode` for one local container.
+      lib.mkAiEffectHarnessCommands =
+        { lib, pkgs }:
+        (import ./nix/ai-effect-harnesses.nix { inherit lib pkgs; }).local;
+      # `<name>-grok` and `<name>-opencode` for one remote container.
+      lib.mkAiEffectSshHarnessCommands =
+        { lib, pkgs }:
+        (import ./nix/ai-effect-harnesses.nix { inherit lib pkgs; }).ssh;
 
       checks = forAll (
         pkgs:

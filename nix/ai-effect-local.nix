@@ -41,6 +41,7 @@
     "GROK_SHELL"
   ],
   runtimePaths ? [ ],
+  binds ? [ ],
 }:
 let
   mkAiEffectCommand = import ./ai-effect-command.nix { inherit lib pkgs; };
@@ -255,6 +256,7 @@ mkAiEffectCommand {
     harness
     commandName
     shellVars
+    binds
     ;
   prepare = mountPrepare;
   remoteShell = shell;

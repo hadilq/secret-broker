@@ -635,9 +635,12 @@ the mounted directory is the whole filesystem. `container_project` overrides
 the workdir when the place uses a different path than the host project.
 The launcher binds the tool shell, bash, the CA bundle, and
 `~/.grok/auth.json` when that file exists. It does not bind the rest of
-`~/.grok`. With `root_mount`, the jailed client uses
-`AI_EFFECT_SOCKET=/run/ai-effect/<name>.sock` and `HOME=/tmp/grok-home`, so
-the token directory is not created in the place.
+`~/.grok`. `binds` mounts more host paths. With `root_mount`, the jailed
+client uses `AI_EFFECT_SOCKET=/run/ai-effect/<name>.sock` and
+`HOME=/tmp/grok-home`. `XDG_CONFIG_HOME`, `XDG_DATA_HOME`,
+`XDG_STATE_HOME`, and `XDG_CACHE_HOME` are set under that home too, so a
+session value that still names the host home does not send writes into
+the place. The token directory is not created in the place.
 
 `lib.mkAiEffectLocalCommand` and `lib.mkAiEffectRemoteCommand` are the
 generic container prefixes. `runtime` is one command with the same flags
@@ -649,6 +652,13 @@ runtime: `mkAiEffectPodmanCommand`, `mkAiEffectDockerCommand`,
 them depend on a shell package, and none put the shell on the prefix:
 `ai-effect` appends it. Images, volume layouts, and daemons stay with the
 caller.
+
+`lib.mkAiEffectHarnessCommands` and `lib.mkAiEffectSshHarnessCommands`
+build `<name>-grok` and `<name>-opencode` for one container. The caller
+passes the grok binary, the secret-broker package, and the host home
+directory. OpenCode defaults to `pkgs.opencode`. Its socket name is
+`<name>-opencode`, and its state directories are bind-mounted from that
+home onto `/tmp/grok-home`. Grok's socket name stays `name`.
 
 None of these commands start or create a container or a remote session.
 The local command is `<runtime> exec -i -t -w @cwd <container>`, plus

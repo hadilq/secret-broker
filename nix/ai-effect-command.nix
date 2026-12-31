@@ -6,7 +6,8 @@
 # `ai-effect supervise` with that prefix, and runs the harness inside
 # `ai-effect launch`. The harness can see the project directory, its own
 # binary, the store paths it needs to execute, and `~/.grok/auth.json`
-# when that file exists. It cannot see the rest of the host. Prepare may
+# when that file exists. `binds` mounts more host paths. It cannot see
+# the rest of the host. Prepare may
 # set `project_mount` to a host directory that should appear at the
 # project path. It may set `root_mount` when that directory should be the
 # whole filesystem, and `container_project` when the workdir inside it is
@@ -39,10 +40,17 @@
   # the CA bundle, and the tool-shell script. A static harness binary is
   # bound on its own. A dynamic one needs its closure here.
   runtime ? [ ],
+  # Host paths mounted in the jail. `src` and `dst` are absolute.
+  # `readOnly` defaults to false. `create` runs `mkdir -p` on `src`
+  # first; a `src` that is still missing is skipped.
+  binds ? [ ],
 }:
 let
   safeName = builtins.match "[A-Za-z0-9._-]+" name;
   safeVar = var: builtins.match "[A-Za-z_][A-Za-z0-9_]*" var != null;
+  # Absolute, not `/`, and one line. Spaces stay in the quoted word.
+  bindPath = s: builtins.match "/.+" s != null && s != "/" && !lib.hasInfix "\n" s;
+  bindOk = b: lib.isAttrs b && b ? src && b ? dst && bindPath b.src && bindPath b.dst;
   bin = "${package}/bin/ai-effect";
   # Grok 1.0.77 uses GROK_SHELL only when the path's final component is
   # exactly `zsh` or `bash`. A name that merely ends in those letters
@@ -76,6 +84,9 @@ in
 assert lib.assertMsg (safeName != null) "mkAiEffectCommand: name must be a single path segment";
 assert lib.assertMsg (lib.all safeVar shellVars)
   "mkAiEffectCommand: shellVars must be environment variable names";
+assert lib.assertMsg (
+  lib.isList binds && lib.all bindOk binds
+) "mkAiEffectCommand: each bind needs absolute src and dst paths other than /";
 pkgs.writeShellScriptBin commandName ''
   set -euo pipefail
   effect_cleanup() {
@@ -143,12 +154,28 @@ pkgs.writeShellScriptBin commandName ''
   if [ -n "''${root_mount:-}" ]; then
     # The container store and /home are not writable. The token directory
     # is created on the private /tmp, not inside the container.
+    # A desktop session sets the XDG dirs to the host home. OpenCode
+    # follows XDG_DATA_HOME and ignores HOME, then cannot create
+    # ~/.local/share/opencode/log inside the container. Point the four
+    # state dirs at the jail home, which is where `binds` are mounted.
     export HOME=/tmp/grok-home
+    export XDG_CONFIG_HOME=/tmp/grok-home/.config
+    export XDG_DATA_HOME=/tmp/grok-home/.local/share
+    export XDG_STATE_HOME=/tmp/grok-home/.local/state
+    export XDG_CACHE_HOME=/tmp/grok-home/.cache
   fi
   token="''${HOME:-}/.grok/auth.json"
   if [ -f "$host_token" ]; then
     args+=(--ro-bind "$host_token" "$token")
   fi
+  ${lib.concatMapStrings (b: ''
+    ${lib.optionalString (b.create or false) "mkdir -p ${lib.escapeShellArg b.src}"}
+    if [ -e ${lib.escapeShellArg b.src} ]; then
+      args+=(${
+        if b.readOnly or false then "--ro-bind" else "--bind"
+      } ${lib.escapeShellArg b.src} ${lib.escapeShellArg b.dst})
+    fi
+  '') binds}
   args+=(--bind "$sock" "/run/ai-effect/${name}.sock")
   args+=(-- ${harness} "$@")
   ${bin} "''${args[@]}"
