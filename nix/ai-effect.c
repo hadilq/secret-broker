@@ -9,9 +9,17 @@
  * command. Two tokens are rewritten per command: `@cwd` becomes that
  * command's working directory, and `@tty ARG` keeps ARG only when standard
  * input is a terminal. The command is appended after the prefix. A shell
- * invocation with -c (including -lc) appends `SHELL -c SCRIPT`. With no
- * command, it appends SHELL. `--shell` names that interpreter and defaults
- * to /bin/sh. It is an argument of the prefix program, not a host shell.
+ * invocation with -c (including -lc) appends `SHELL -c SCRIPT`. Arguments
+ * before -c are not forwarded, and -l is dropped. With no command, it
+ * appends SHELL. `--shell` names that interpreter and defaults to /bin/sh.
+ * It is an argument of the prefix program, not a host shell.
+ *
+ * Grok puts the command on fd 5 and a snapshot on fd 3. Those are not
+ * stdin. The client reads both to EOF. When either is open, the supervisor
+ * restores them on the same numbers in the remote shell, clears the
+ * positional parameters (Grok's own invocation is `shell -c SCRIPT --`, so
+ * "$@" is empty), and then sources the original script. A command that
+ * opens neither is appended unchanged.
  *
  * AI_EFFECT_SOCKET, when it is an absolute path, selects the supervisor socket.
  * Otherwise the socket is /run/user/<uid>/ai-effect.sock. A relative value is
@@ -67,6 +75,9 @@
 #define MAX_PREFIX 64
 /* Longest prefix plus the longest command the protocol accepts. */
 #define MAX_ARGV (MAX_PREFIX + MAX_ARGS)
+/* Each chunk is one argv element, under MAX_ARG_STRLEN, and a multiple of 3
+ * so every chunk but the last is valid base64 on its own. */
+#define FD_CHUNK 49152
 
 static int write_full(int fd, const void *buf, size_t n) {
     const char *p = buf;
@@ -297,6 +308,205 @@ static int send_fds(int fd, const int fds[3]) {
     return n < 0 ? -1 : 0;
 }
 
+struct PipeBytes {
+    const unsigned char *data;
+    uint32_t len;
+    int present;
+};
+
+/* Read fd 3 and fd 5 until the writer closes them. Grok's shell script
+ * blocks until that EOF, so both have to be drained together. */
+static int drain_shell_fds(struct PipeBytes *fd3, struct PipeBytes *fd5) {
+    int numbers[2] = {3, 5};
+    struct PipeBytes *blobs[2] = {fd3, fd5};
+    int active[2] = {0, 0};
+    int nactive = 0;
+    int i;
+    for (i = 0; i < 2; i++) {
+        int flags;
+        blobs[i]->data = NULL;
+        blobs[i]->len = 0;
+        blobs[i]->present = 0;
+        struct stat st;
+        /* Grok's command and snapshot are pipes. An inherited fd that is
+         * not a pipe must not be drained. */
+        if (fcntl(numbers[i], F_GETFD) < 0 || fstat(numbers[i], &st) < 0 || !S_ISFIFO(st.st_mode)) {
+            continue;
+        }
+        flags = fcntl(numbers[i], F_GETFL);
+        if (flags >= 0) {
+            (void)fcntl(numbers[i], F_SETFL, flags | O_NONBLOCK);
+        }
+        blobs[i]->present = 1;
+        active[i] = 1;
+        nactive++;
+    }
+    while (nactive > 0) {
+        struct pollfd pfds[2];
+        int map[2];
+        int np = 0;
+        int pr;
+        int k;
+        for (i = 0; i < 2; i++) {
+            if (!active[i]) {
+                continue;
+            }
+            pfds[np].fd = numbers[i];
+            pfds[np].events = POLLIN;
+            pfds[np].revents = 0;
+            map[np] = i;
+            np++;
+        }
+        pr = poll(pfds, (nfds_t)np, 60000);
+        if (pr < 0) {
+            if (errno == EINTR) {
+                continue;
+            }
+            return -1;
+        }
+        if (pr == 0) {
+            return -1;
+        }
+        for (k = 0; k < np; k++) {
+            unsigned char buf[4096];
+            ssize_t r;
+            unsigned char *next;
+            unsigned char *cur;
+            int slot;
+            if ((pfds[k].revents & (POLLIN | POLLHUP | POLLERR)) == 0) {
+                continue;
+            }
+            slot = map[k];
+            r = read(numbers[slot], buf, sizeof buf);
+            if (r < 0) {
+                if (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK) {
+                    continue;
+                }
+                return -1;
+            }
+            if (r == 0) {
+                active[slot] = 0;
+                nactive--;
+                continue;
+            }
+            if ((size_t)blobs[slot]->len + (size_t)r > MAX_MSG) {
+                return -1;
+            }
+            cur = (unsigned char *)blobs[slot]->data;
+            next = realloc(cur, (size_t)blobs[slot]->len + (size_t)r);
+            if (next == NULL) {
+                return -1;
+            }
+            blobs[slot]->data = next;
+            memcpy(next + blobs[slot]->len, buf, (size_t)r);
+            blobs[slot]->len += (uint32_t)r;
+        }
+    }
+    return 0;
+}
+
+static void free_pipe(struct PipeBytes *blob) {
+    free((void *)blob->data);
+    blob->data = NULL;
+    blob->len = 0;
+}
+
+static char *b64_encode(const unsigned char *data, uint32_t len) {
+    static const char tab[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    uint32_t out_len = 4u * ((len + 2u) / 3u);
+    char *out = malloc((size_t)out_len + 1u);
+    uint32_t i = 0;
+    uint32_t o = 0;
+    if (out == NULL) {
+        return NULL;
+    }
+    while (i + 3u <= len) {
+        unsigned int n = ((unsigned int)data[i] << 16) | ((unsigned int)data[i + 1] << 8) | (unsigned int)data[i + 2];
+        out[o++] = tab[(n >> 18) & 63u];
+        out[o++] = tab[(n >> 12) & 63u];
+        out[o++] = tab[(n >> 6) & 63u];
+        out[o++] = tab[n & 63u];
+        i += 3u;
+    }
+    if (i < len) {
+        unsigned int n = (unsigned int)data[i] << 16;
+        out[o++] = tab[(n >> 18) & 63u];
+        if (i + 1u < len) {
+            n |= (unsigned int)data[i + 1] << 8;
+            out[o++] = tab[(n >> 12) & 63u];
+            out[o++] = tab[(n >> 6) & 63u];
+            out[o++] = '=';
+        } else {
+            out[o++] = tab[(n >> 12) & 63u];
+            out[o++] = '=';
+            out[o++] = '=';
+        }
+    }
+    out[o] = '\0';
+    return out;
+}
+
+static int push_arg(const char **argv, int *n, int cap, const char *arg) {
+    if (*n >= cap) {
+        return -1;
+    }
+    argv[(*n)++] = arg;
+    return 0;
+}
+
+/* Tag plus base64 chunks. An empty present stream is the tag alone, so the
+ * remote side still opens an empty fd. */
+static int push_blob(const char **argv, int *n, int cap, char **owned, int *nowned, const char *tag, const struct PipeBytes *blob) {
+    uint32_t off = 0;
+    if (!blob->present) {
+        return 0;
+    }
+    if (push_arg(argv, n, cap, tag) < 0) {
+        return -1;
+    }
+    while (off < blob->len) {
+        uint32_t take = blob->len - off;
+        char *enc;
+        if (take > FD_CHUNK) {
+            take = FD_CHUNK;
+        }
+        if (off + take < blob->len) {
+            take -= take % 3u;
+        }
+        enc = b64_encode(blob->data + off, take);
+        if (enc == NULL || *nowned >= MAX_ARGS || push_arg(argv, n, cap, enc) < 0) {
+            free(enc);
+            return -1;
+        }
+        owned[(*nowned)++] = enc;
+        off += take;
+    }
+    return 0;
+}
+
+static const char shell_bootstrap[] =
+    "__d=$(mktemp -d \"${TMPDIR:-/tmp}/ai-effect.XXXXXX\") || exit 126\n"
+    "trap 'rm -rf \"$__d\"' EXIT\n"
+    "__out=\n"
+    "for __a in \"$@\"; do\n"
+    "  case \"$__a\" in\n"
+    "    __AE_FD3__) : > \"$__d/3\"; __out=$__d/3; continue ;;\n"
+    "    __AE_FD5__) : > \"$__d/5\"; __out=$__d/5; continue ;;\n"
+    "    __AE_SCRIPT__) : > \"$__d/s\"; __out=$__d/s; continue ;;\n"
+    "  esac\n"
+    "  if [ -n \"$__out\" ]; then\n"
+    "    printf '%s' \"$__a\" | base64 -d >> \"$__out\" || exit 126\n"
+    "  fi\n"
+    "done\n"
+    "[ -f \"$__d/3\" ] && { exec 3< \"$__d/3\" || exit 126; }\n"
+    "[ -f \"$__d/5\" ] && { exec 5< \"$__d/5\" || exit 126; }\n"
+    "[ -f \"$__d/s\" ] || exit 126\n"
+    /* Grok does `set -- \"$cmd\" \"$@\"`. `shell -c SCRIPT --` leaves
+     * \"$@\" empty, so the chunks must not still be positional parameters. */
+    "unset __a __out\n"
+    "set --\n"
+    ". \"$__d/s\"\n";
+
 /* Copy the prefix into out. Returns the length, or -1 if it does not fit. */
 static int expand_prefix(const struct Effect *effect, const char *cwd, int tty, const char **out, int cap) {
     int n = 0;
@@ -330,12 +540,16 @@ static int expand_prefix(const struct Effect *effect, const char *cwd, int tty, 
     return n;
 }
 
-static uint32_t run_prefix(const struct Effect *effect, const char *cwd, const char *script, char **cmd, int cmd_argc, const int io[3]) {
+static uint32_t run_prefix(const struct Effect *effect, const char *cwd, const char *script, char **cmd, int cmd_argc, const struct PipeBytes *fd3, const struct PipeBytes *fd5, const int io[3]) {
     const char *argv[MAX_ARGV + 1];
+    char *owned[MAX_ARGS];
+    int nowned = 0;
     int n;
     int tty;
     pid_t pid;
     int status = 0;
+    int failed = 0;
+    struct PipeBytes script_blob;
     if (!under_project(cwd, effect->project)) {
         dprintf(io[2], "ai-effect: %s is outside %s\n", cwd, effect->project);
         return 126;
@@ -347,13 +561,26 @@ static uint32_t run_prefix(const struct Effect *effect, const char *cwd, const c
         return 126;
     }
     if (script != NULL) {
-        if (n > MAX_ARGV - 3) {
+        int restore = (fd3 != NULL && fd3->present) || (fd5 != NULL && fd5->present);
+        if (restore) {
+            /* $0 is not part of "$@", so the first real token is a dummy. */
+            script_blob.data = (const unsigned char *)script;
+            script_blob.len = (uint32_t)strlen(script);
+            script_blob.present = 1;
+            if (push_arg(argv, &n, MAX_ARGV, effect->shell) < 0 || push_arg(argv, &n, MAX_ARGV, "-c") < 0 || push_arg(argv, &n, MAX_ARGV, shell_bootstrap) < 0 || push_arg(argv, &n, MAX_ARGV, "__AE__") < 0 || push_blob(argv, &n, MAX_ARGV, owned, &nowned, "__AE_FD3__", fd3) < 0 || push_blob(argv, &n, MAX_ARGV, owned, &nowned, "__AE_FD5__", fd5) < 0 || push_blob(argv, &n, MAX_ARGV, owned, &nowned, "__AE_SCRIPT__", &script_blob) < 0) {
+                failed = 1;
+            }
+        } else if (push_arg(argv, &n, MAX_ARGV, effect->shell) < 0 || push_arg(argv, &n, MAX_ARGV, "-c") < 0 || push_arg(argv, &n, MAX_ARGV, script) < 0) {
+            failed = 1;
+        }
+        if (failed) {
+            int i;
             dprintf(io[2], "ai-effect: too many arguments\n");
+            for (i = 0; i < nowned; i++) {
+                free(owned[i]);
+            }
             return 126;
         }
-        argv[n++] = effect->shell;
-        argv[n++] = "-c";
-        argv[n++] = script;
     } else if (cmd_argc == 0) {
         if (n > MAX_ARGV - 1) {
             dprintf(io[2], "ai-effect: too many arguments\n");
@@ -372,6 +599,10 @@ static uint32_t run_prefix(const struct Effect *effect, const char *cwd, const c
     argv[n] = NULL;
     pid = fork();
     if (pid < 0) {
+        int i;
+        for (i = 0; i < nowned; i++) {
+            free(owned[i]);
+        }
         return 126;
     }
     if (pid == 0) {
@@ -382,7 +613,17 @@ static uint32_t run_prefix(const struct Effect *effect, const char *cwd, const c
         _exit(127);
     }
     if (waitpid(pid, &status, 0) < 0) {
+        int i;
+        for (i = 0; i < nowned; i++) {
+            free(owned[i]);
+        }
         return 126;
+    }
+    {
+        int i;
+        for (i = 0; i < nowned; i++) {
+            free(owned[i]);
+        }
     }
     if (WIFEXITED(status)) {
         return (uint32_t)WEXITSTATUS(status);
@@ -472,7 +713,50 @@ static void handle_client(const struct Effect *effect, int conn) {
     if (split_shell((int)argc, args, &script, &cmd, &cmd_argc) < 0) {
         goto done;
     }
-    code = run_prefix(effect, cwd, script, cmd, cmd_argc, io);
+    {
+        struct PipeBytes fd3 = {0};
+        struct PipeBytes fd5 = {0};
+        uint32_t flags;
+        if (p + 4 > end) {
+            goto done;
+        }
+        flags = get_u32(p);
+        p += 4;
+        if ((flags & 1u) != 0) {
+            uint32_t n;
+            if (p + 4 > end) {
+                goto done;
+            }
+            n = get_u32(p);
+            p += 4;
+            if ((size_t)n > MAX_MSG || p + n > end) {
+                goto done;
+            }
+            fd3.present = 1;
+            fd3.data = p;
+            fd3.len = n;
+            p += n;
+        }
+        if ((flags & 2u) != 0) {
+            uint32_t n;
+            if (p + 4 > end) {
+                goto done;
+            }
+            n = get_u32(p);
+            p += 4;
+            if ((size_t)n > MAX_MSG || p + n > end) {
+                goto done;
+            }
+            fd5.present = 1;
+            fd5.data = p;
+            fd5.len = n;
+            p += n;
+        }
+        if (p != end) {
+            goto done;
+        }
+        code = run_prefix(effect, cwd, script, cmd, cmd_argc, &fd3, &fd5, io);
+    }
 done:
     put_u32(code_buf, code);
     if (conn >= 0) {
@@ -618,8 +902,17 @@ static int client(int argc, char **argv) {
         fprintf(stderr, "ai-effect: socket path is too long\n");
         return 126;
     }
+    struct PipeBytes fd3 = {0};
+    struct PipeBytes fd5 = {0};
+    uint32_t flags = 0;
     if (getcwd(cwd, sizeof cwd) == NULL) {
         perror("ai-effect: getcwd");
+        return 126;
+    }
+    if (drain_shell_fds(&fd3, &fd5) < 0) {
+        fprintf(stderr, "ai-effect: could not read the shell command\n");
+        free_pipe(&fd3);
+        free_pipe(&fd5);
         return 126;
     }
     len += 4 + strlen(cwd);
@@ -628,12 +921,37 @@ static int client(int argc, char **argv) {
         size_t n = strlen(argv[i]);
         if (n > MAX_MSG || len > MAX_MSG - 4 - n) {
             fprintf(stderr, "ai-effect: command is too long\n");
+            free_pipe(&fd3);
+            free_pipe(&fd5);
             return 126;
         }
         len += 4 + n;
     }
+    len += 4;
+    if (fd3.present) {
+        flags |= 1u;
+        if ((size_t)fd3.len > MAX_MSG || len + 4 + (size_t)fd3.len > MAX_MSG) {
+            fprintf(stderr, "ai-effect: command is too long\n");
+            free_pipe(&fd3);
+            free_pipe(&fd5);
+            return 126;
+        }
+        len += 4 + fd3.len;
+    }
+    if (fd5.present) {
+        flags |= 2u;
+        if ((size_t)fd5.len > MAX_MSG || len + 4 + (size_t)fd5.len > MAX_MSG) {
+            fprintf(stderr, "ai-effect: command is too long\n");
+            free_pipe(&fd3);
+            free_pipe(&fd5);
+            return 126;
+        }
+        len += 4 + fd5.len;
+    }
     msg = malloc(len);
     if (msg == NULL) {
+        free_pipe(&fd3);
+        free_pipe(&fd5);
         return 126;
     }
     put_u32(msg, MAGIC);
@@ -654,7 +972,26 @@ static int client(int argc, char **argv) {
             memcpy(p, argv[i], n);
             p += n;
         }
+        put_u32(p, flags);
+        p += 4;
+        if (fd3.present) {
+            put_u32(p, fd3.len);
+            p += 4;
+            if (fd3.len > 0) {
+                memcpy(p, fd3.data, fd3.len);
+                p += fd3.len;
+            }
+        }
+        if (fd5.present) {
+            put_u32(p, fd5.len);
+            p += 4;
+            if (fd5.len > 0) {
+                memcpy(p, fd5.data, fd5.len);
+            }
+        }
     }
+    free_pipe(&fd3);
+    free_pipe(&fd5);
     memset(&addr, 0, sizeof addr);
     addr.sun_family = AF_UNIX;
     memcpy(addr.sun_path, sock_path, strlen(sock_path) + 1);

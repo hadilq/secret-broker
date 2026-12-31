@@ -600,9 +600,16 @@ with.
 
 `ai-effect` is not a shell and it does not link against bash, zsh, or fish.
 Point the harness tool shell at it with `GROK_SHELL` or `SHELL`. Grok 1.0.77
-keeps that path only when it contains `zsh`, so `lib.mkAiEffectCommand` names
-its tool-shell script `ai-effect-<name>-zsh`. That script is bash. It does
-not run the zsh package.
+keeps that path only when its final component is `zsh` or `bash`. A path that
+merely contains those letters is ignored, and Grok then runs its own shell
+in the jail. `lib.mkAiEffectCommand` installs the tool shell as a file named
+`zsh` or `bash`. The file is a bash script. It does not run the zsh package.
+Grok speaks that dialect: the command is on fd 5 and a snapshot is on fd 3,
+and the invocation is `shell -c SCRIPT --`, so `"$@"` is empty. `ai-effect`
+carries both descriptors to the remote interpreter, opens them on the same
+numbers, clears the positional parameters, and sources the script. A
+configured shell of `sh` is run as `bash`, because that script is not valid
+when bash is invoked as `sh`.
 
 `ai-effect launch` is the harness jail. It pivots into a new user, mount, and
 pid namespace. The host root is not mounted. The harness can open the project

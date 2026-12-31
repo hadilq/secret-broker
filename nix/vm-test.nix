@@ -130,11 +130,34 @@ let
             # Hardware (FIDO2/PAM) is armed only after the UI is showing.
             wf(s, b"J", json.dumps({"kind": "ready", "id": rid}).encode())
             if mode == "pin":
-                for i, pin in enumerate(arg.split(",")):
-                    if i > 1:
-                        time.sleep(2 ** (i - 1) + 0.3)
+                # One PIN at a time. Argon2 and the server backoff both run
+                # after the previous attempt; a PIN sent before that finishes
+                # comes back as "Too fast" and is not counted.
+                pins = arg.split(",")
+                i = 0
+                while i < len(pins):
                     wf(s, b"J", json.dumps({"kind": "pin", "id": rid}).encode())
-                    wf(s, b"P", pin.encode())
+                    wf(s, b"P", pins[i].encode())
+                    while True:
+                        t, p = rf(s)
+                        m = json.loads(p)
+                        note(m)
+                        if m.get("kind") == "done":
+                            sys.exit(0 if m.get("ok") else 1)
+                        if m.get("kind") != "update":
+                            continue
+                        msg = m.get("message", "")
+                        if msg.startswith("Too fast:"):
+                            secs = 1
+                            for part in msg.split():
+                                if part.endswith("s") and part[:-1].isdigit():
+                                    secs = int(part[:-1])
+                                    break
+                            time.sleep(secs)
+                            break
+                        if msg.startswith("Wrong PIN"):
+                            i += 1
+                            break
             elif mode == "deny":
                 wf(s, b"J", json.dumps({"kind": "deny", "id": rid}).encode())
         elif m["kind"] == "done":

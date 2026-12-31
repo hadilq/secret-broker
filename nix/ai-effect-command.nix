@@ -44,15 +44,26 @@ let
   safeName = builtins.match "[A-Za-z0-9._-]+" name;
   safeVar = var: builtins.match "[A-Za-z_][A-Za-z0-9_]*" var != null;
   bin = "${package}/bin/ai-effect";
-  # The store path contains "zsh". Grok 1.0.77 keeps a tool shell only when
-  # its path does. This script is still bash; it does not run the zsh package.
-  # Inside the jail the process uid is 0, so $(id -u) is not the host user.
-  # The supervisor still listens on /run/user/<uid>/; this path is only the
-  # bind inside the jail.
-  client = pkgs.writeShellScript "ai-effect-${name}-zsh" ''
-    export AI_EFFECT_SOCKET=/run/ai-effect/${name}.sock
-    exec ${bin} "$@"
-  '';
+  # Grok 1.0.77 uses GROK_SHELL only when the path's final component is
+  # exactly `zsh` or `bash`. A name that merely ends in those letters
+  # (`ai-effect-<name>-zsh`) is ignored, and Grok then execs a real shell
+  # in the jail. The file is still bash; it does not run the zsh package.
+  # `sh` is presented as bash: Grok will not keep a path named `sh`, and
+  # the script it sends is not valid when bash is invoked as sh.
+  shellBase = builtins.baseNameOf remoteShell;
+  toolName = if shellBase == "zsh" then "zsh" else "bash";
+  interpreter = if shellBase == "sh" then "bash" else remoteShell;
+  client = pkgs.writeTextFile {
+    name = "ai-effect-${name}-${toolName}";
+    destination = "/${toolName}";
+    executable = true;
+    text = ''
+      #!${pkgs.bash}/bin/bash
+      export AI_EFFECT_SOCKET=/run/ai-effect/${name}.sock
+      exec ${bin} "$@"
+    '';
+  };
+  toolShell = "${client}/${toolName}";
   closure = pkgs.closureInfo {
     rootPaths = [
       package
@@ -91,7 +102,7 @@ pkgs.writeShellScriptBin commandName ''
   ${bin} supervise \
     --socket "$sock" \
     --project "$project" \
-    --shell ${lib.escapeShellArg remoteShell} \
+    --shell ${lib.escapeShellArg interpreter} \
     -- "''${prefix[@]}" &
   sup=$!
   i=0
@@ -106,7 +117,7 @@ pkgs.writeShellScriptBin commandName ''
     echo "ai-effect: supervisor did not open $sock" >&2
     exit 1
   fi
-  ${lib.concatMapStrings (var: "export ${var}=${client}\n") shellVars}
+  ${lib.concatMapStrings (var: "export ${var}=${toolShell}\n") shellVars}
   export SSL_CERT_FILE=${pkgs.cacert}/etc/ssl/certs/ca-bundle.crt
   args=(launch --project "$project")
   if [ -n "''${root_mount:-}" ]; then

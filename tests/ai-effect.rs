@@ -17,6 +17,7 @@ use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
+use std::os::unix::process::CommandExt;
 use std::process::{Child, Command, Output, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::OnceLock;
@@ -243,15 +244,23 @@ fn wait_child(child: Child) -> Output {
 }
 
 fn client_at(_fix: &Fix, cwd: &Path, socket_env: &str, args: &[&str], stdin: &[u8]) -> Output {
-    let mut child = Command::new(binary())
-        .args(args)
+    let mut cmd = Command::new(binary());
+    cmd.args(args)
         .current_dir(cwd)
         .env("AI_EFFECT_SOCKET", socket_env)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .unwrap();
+        .stderr(Stdio::piped());
+    // SAFETY: close is async-signal-safe. nix-shell leaves a pipe on fd 3.
+    // That pipe is not Grok's snapshot, and the client would carry it.
+    unsafe {
+        cmd.pre_exec(|| {
+            libc::close(3);
+            libc::close(5);
+            Ok(())
+        });
+    }
+    let mut child = cmd.spawn().unwrap();
     {
         let mut input = child.stdin.take().unwrap();
         input.write_all(stdin).unwrap();
@@ -349,6 +358,186 @@ fn shell_metacharacters_stay_one_argument() {
     let argv = recorded(&fix);
     assert_tail(&argv, &["/bin/sh", "-c", script.as_str()]);
     assert!(!marker.exists());
+}
+
+#[test]
+fn shell_pipes_are_carried_to_the_remote_shell() {
+    let fix = Fix::new();
+    let _sup = start(&fix, &[]);
+    let mut p3 = [0; 2];
+    let mut p5 = [0; 2];
+    // SAFETY: pipe returns two fresh fds. The child closes its copies.
+    unsafe {
+        assert_eq!(libc::pipe(p3.as_mut_ptr()), 0);
+        assert_eq!(libc::pipe(p5.as_mut_ptr()), 0);
+    }
+    let (r3, w3, r5, w5) = (p3[0], p3[1], p5[0], p5[1]);
+    assert!(r3 > 5 && w3 > 5 && r5 > 5 && w5 > 5);
+    let mut cmd = Command::new(binary());
+    cmd.args(["-c", "echo hi"])
+        .current_dir(&fix.project)
+        .env("AI_EFFECT_SOCKET", &fix.socket)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    // SAFETY: dup2 onto 3 and 5, then close the pipe ends in the child so
+    // the parent's write end is the only one left.
+    unsafe {
+        cmd.pre_exec(move || {
+            if libc::dup2(r3, 3) < 0 || libc::dup2(r5, 5) < 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            libc::close(r3);
+            libc::close(w3);
+            libc::close(r5);
+            libc::close(w5);
+            Ok(())
+        });
+    }
+    let child = cmd.spawn().unwrap();
+    // SAFETY: these are the pipe ends this test opened. The child has its
+    // own copies of the read ends.
+    unsafe {
+        libc::close(r3);
+        libc::close(r5);
+        assert_eq!(libc::write(w3, b"SNAP".as_ptr().cast(), 4), 4);
+        assert_eq!(libc::write(w5, b"CMD".as_ptr().cast(), 3), 3);
+        libc::close(w3);
+        libc::close(w5);
+    }
+    let out = wait_child(child);
+    assert_eq!(out.status.code(), Some(0), "{}", text(&out.stderr));
+    let argv = recorded(&fix);
+    let tail = after_double_dash(&argv);
+    assert_eq!(tail[0], "/bin/sh");
+    assert_eq!(tail[1], "-c");
+    assert!(tail[2].contains("base64 -d"), "{tail:?}");
+    assert!(tail[2].contains("set --"), "{tail:?}");
+    assert!(tail.iter().any(|arg| arg == "__AE_FD3__"), "{tail:?}");
+    assert!(tail.iter().any(|arg| arg == "__AE_FD5__"), "{tail:?}");
+    assert!(tail.iter().any(|arg| arg == "U05BUA=="), "{tail:?}");
+    assert!(tail.iter().any(|arg| arg == "Q01E"), "{tail:?}");
+    assert!(!tail.iter().any(|arg| arg == "echo hi"), "{tail:?}");
+}
+
+fn shell_bin(name: &str) -> Option<String> {
+    let out = Command::new("sh")
+        .arg("-c")
+        .arg(format!("command -v {name}"))
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let path = String::from_utf8(out.stdout).ok()?.trim().to_string();
+    if path.starts_with('/') {
+        Some(path)
+    } else {
+        None
+    }
+}
+
+fn high_fd(fd: i32) -> i32 {
+    if fd > 5 {
+        return fd;
+    }
+    // SAFETY: F_DUPFD returns a new fd at or above 6, or -1.
+    let n = unsafe { libc::fcntl(fd, libc::F_DUPFD, 6) };
+    assert!(n > 5, "F_DUPFD: {}", std::io::Error::last_os_error());
+    // SAFETY: fd is the descriptor just duplicated. The new fd stays open.
+    unsafe {
+        libc::close(fd);
+    }
+    n
+}
+
+/// `shell -c` with pipes on 3 and 5. The remote interpreter must see the
+/// bytes and an empty "$@", which is what `shell -c SCRIPT --` provides.
+fn assert_shell_sees_pipes(shell: &str) {
+    let fix = Fix::new();
+    let runner = fix.tmp.path.join("run-after-dashdash");
+    fs::write(
+        &runner,
+        "#!/bin/sh\nwhile [ $# -gt 0 ]; do\n  if [ \"$1\" = -- ]; then shift; break; fi\n  shift\ndone\nexec \"$@\"\n",
+    )
+    .unwrap();
+    fs::set_permissions(&runner, Permissions::from_mode(0o755)).unwrap();
+    let _sup = start_with(
+        &fix,
+        &runner,
+        &fix.project,
+        &fix.socket,
+        &["--"],
+        Some(shell),
+        &[],
+    );
+    let mut p3 = [0; 2];
+    let mut p5 = [0; 2];
+    // SAFETY: pipe returns two fresh fds. The child closes its copies.
+    unsafe {
+        assert_eq!(libc::pipe(p3.as_mut_ptr()), 0);
+        assert_eq!(libc::pipe(p5.as_mut_ptr()), 0);
+    }
+    let (r3, w3, r5, w5) = (
+        high_fd(p3[0]),
+        high_fd(p3[1]),
+        high_fd(p5[0]),
+        high_fd(p5[1]),
+    );
+    let mut cmd = Command::new(binary());
+    // Same shape as Grok: one string from fd 5, a snapshot from fd 3, and
+    // the original positional parameters appended.
+    cmd.args([
+        "-c",
+        "IFS= read -r -d '' cmd <&5; snap=$(cat <&3); printf '%s|%s|%s\\n' \"$snap\" \"$cmd\" \"$#\"",
+    ])
+    .current_dir(&fix.project)
+    .env("AI_EFFECT_SOCKET", &fix.socket)
+    .stdin(Stdio::null())
+    .stdout(Stdio::piped())
+    .stderr(Stdio::piped());
+    // SAFETY: dup2 and close are async-signal-safe. The child places the
+    // read ends on fds 3 and 5 and drops every other copy.
+    unsafe {
+        cmd.pre_exec(move || {
+            if libc::dup2(r3, 3) < 0 || libc::dup2(r5, 5) < 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            libc::close(r3);
+            libc::close(w3);
+            libc::close(r5);
+            libc::close(w5);
+            Ok(())
+        });
+    }
+    let child = cmd.spawn().unwrap();
+    // SAFETY: these are the pipe ends this test opened. The child has its
+    // own copies of the read ends.
+    unsafe {
+        libc::close(r3);
+        libc::close(r5);
+        assert_eq!(libc::write(w3, b"SNAP".as_ptr().cast(), 4), 4);
+        assert_eq!(libc::write(w5, b"CMD".as_ptr().cast(), 3), 3);
+        libc::close(w3);
+        libc::close(w5);
+    }
+    let out = wait_child(child);
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "{shell} stderr:\n{}",
+        text(&out.stderr)
+    );
+    assert_eq!(text(&out.stdout), "SNAP|CMD|0\n", "{shell}");
+}
+
+#[test]
+fn shell_pipes_run_inside_the_remote_interpreter() {
+    let bash = shell_bin("bash").expect("bash");
+    assert_shell_sees_pipes(&bash);
+    if let Some(zsh) = shell_bin("zsh") {
+        assert_shell_sees_pipes(&zsh);
+    }
 }
 
 #[test]
