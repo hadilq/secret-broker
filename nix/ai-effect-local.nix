@@ -276,6 +276,8 @@ mkAiEffectCommand {
     esac
     # @cwd and @tty are filled in per command. --shell is the interpreter
     # on the far side of this prefix, so it is not an element here.
+    # podman and docker stop reading options at the container name, so
+    # a `--` after that name would be the program they try to run.
     prefix=(
       "$runtime_bin" exec -i "@tty" -t
     )
@@ -287,6 +289,6 @@ mkAiEffectCommand {
         prefix+=(-e "${var}=''${${var}}")
       fi
     '') forwardEnv}
-    prefix+=(${containerArg} --)
+    prefix+=(${containerArg})
   '';
 }

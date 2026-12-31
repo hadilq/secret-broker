@@ -585,8 +585,9 @@ It is an argument of the prefix, not a shell `ai-effect` runs on the host, so
 `podman exec`, `ssh`, and `ssh` in front of `podman exec` are prefixes a
 launcher passes in. OpenSSH joins those arguments into one string for the
 remote shell, so a launcher that must keep each argument quotes them before
-calling `ssh`. End the prefix with `--` when the next arguments must be the
-remote command (`podman exec … --`).
+calling `ssh`. The `--` in that helper separates ssh options from the remote
+command. `podman exec` and `docker exec` stop reading options at the
+container name, so a `--` after that name is the program they try to run.
 
 When the agent executes `ai-effect`, that process only forwards the command
 and the standard streams. It does not execute the command itself. A working
@@ -650,7 +651,7 @@ them depend on a shell package, and none put the shell on the prefix:
 caller.
 
 None of these commands start or create a container or a remote session.
-The local command is `<runtime> exec -i -t -w @cwd <container> --`, plus
+The local command is `<runtime> exec -i -t -w @cwd <container>`, plus
 optional `--user`, `HOME`, and forwarded environment variables. File tools
 see an sshfs of the container root. The sftp server path is an argument
 (`sftpServer`), run as `<runtime> exec` inside the container. The workdir

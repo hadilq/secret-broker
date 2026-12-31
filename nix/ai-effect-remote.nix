@@ -155,7 +155,9 @@ mkAiEffectCommand {
   '';
   prefixScript = ''
     # @tty -t is dropped when stdin is not a terminal. --shell is appended
-    # by ai-effect and is not an element of this prefix.
+    # by ai-effect and is not an element of this prefix. The `--` ends
+    # ssh-exec's own options. podman and docker stop reading options at
+    # the container name, so a `--` after that name would be the program.
     prefix=(
       ${sshExec}
       "@tty" -t
@@ -164,7 +166,6 @@ mkAiEffectCommand {
       ${runtimeArg} exec -i "@tty" -t
       -w "@cwd"
       ${containerArg}
-      --
     )
   '';
 }
