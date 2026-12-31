@@ -371,8 +371,15 @@ fn shell_pipes_are_carried_to_the_remote_shell() {
         assert_eq!(libc::pipe(p3.as_mut_ptr()), 0);
         assert_eq!(libc::pipe(p5.as_mut_ptr()), 0);
     }
-    let (r3, w3, r5, w5) = (p3[0], p3[1], p5[0], p5[1]);
-    assert!(r3 > 5 && w3 > 5 && r5 > 5 && w5 > 5);
+    // pipe() returns the lowest free fds. In a build sandbox that is 3 and
+    // 4, and the child then dup2s onto 3 and 5 and closes these ends. Move
+    // them above 5 first, or that close drops the descriptors the child kept.
+    let (r3, w3, r5, w5) = (
+        high_fd(p3[0]),
+        high_fd(p3[1]),
+        high_fd(p5[0]),
+        high_fd(p5[1]),
+    );
     let mut cmd = Command::new(binary());
     cmd.args(["-c", "echo hi"])
         .current_dir(&fix.project)
